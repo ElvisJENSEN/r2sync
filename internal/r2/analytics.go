@@ -44,6 +44,7 @@ const r2MonthlyUsageGraphQLQuery = `query R2MonthlyUsage(
       }
       r2StorageAdaptiveGroups(
         limit: 10000
+        orderBy: [datetime_DESC]
         filter: {
           datetime_geq: $storageStart
           datetime_leq: $storageEnd
@@ -55,6 +56,7 @@ const r2MonthlyUsageGraphQLQuery = `query R2MonthlyUsage(
         }
         dimensions {
           bucketName
+          datetime
         }
       }
     }
@@ -227,8 +229,9 @@ func (c *GraphQLAnalyticsClient) FetchMonthlyUsage(
 	}
 
 	type bucketSnap struct {
-		bytes    int64
-		datetime string
+		bytes   int64
+		ts      time.Time
+		hasTime bool
 	}
 	byBucket := make(map[string]bucketSnap)
 
@@ -261,19 +264,26 @@ func (c *GraphQLAnalyticsClient) FetchMonthlyUsage(
 				meta = 0
 			}
 			total := payload + meta
-			dt := strings.TrimSpace(st.Dimensions.Datetime)
+			ts, hasTime := parseSnapshotTime(st.Dimensions.Datetime)
 
 			prev, exists := byBucket[bName]
 			if !exists {
-				byBucket[bName] = bucketSnap{bytes: total, datetime: dt}
+				byBucket[bName] = bucketSnap{bytes: total, ts: ts, hasTime: hasTime}
 				continue
 			}
-			if dt != "" && prev.datetime != "" {
-				if dt > prev.datetime || (dt == prev.datetime && total > prev.bytes) {
-					byBucket[bName] = bucketSnap{bytes: total, datetime: dt}
+			switch {
+			case hasTime && prev.hasTime:
+				if ts.After(prev.ts) || (ts.Equal(prev.ts) && total > prev.bytes) {
+					byBucket[bName] = bucketSnap{bytes: total, ts: ts, hasTime: true}
 				}
-			} else if total > prev.bytes {
-				byBucket[bName] = bucketSnap{bytes: total, datetime: dt}
+			case hasTime && !prev.hasTime:
+				byBucket[bName] = bucketSnap{bytes: total, ts: ts, hasTime: true}
+			case !hasTime && prev.hasTime:
+				// Keep timestamped snapshot over untimestamped entry.
+			default:
+				if total > prev.bytes {
+					byBucket[bName] = bucketSnap{bytes: total}
+				}
 			}
 		}
 	}
@@ -331,6 +341,18 @@ func classifyR2Action(actionType string) (isClassA, isClassB bool) {
 	default:
 		return true, false
 	}
+}
+
+func parseSnapshotTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
 }
 
 // matchesBucketName checks whether rawBucket matches targetBucket directly or with Cloudflare R2's

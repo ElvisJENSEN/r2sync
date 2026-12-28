@@ -180,6 +180,19 @@ func TestGraphQLAnalyticsParsing(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected GraphQL variables object, got %#v", gotBody["variables"])
 		}
+		queryStr, _ := gotBody["query"].(string)
+		if !strings.Contains(queryStr, "orderBy: [datetime_DESC]") {
+			t.Fatalf("expected r2StorageAdaptiveGroups query to specify orderBy: [datetime_DESC], got:\n%s", queryStr)
+		}
+		storageIdx := strings.Index(queryStr, "r2StorageAdaptiveGroups")
+		if storageIdx < 0 || !strings.Contains(queryStr[storageIdx:], "datetime") || !strings.Contains(queryStr[storageIdx:], "bucketName") {
+			t.Fatalf("expected r2StorageAdaptiveGroups dimensions to request bucketName and datetime, got:\n%s", queryStr)
+		}
+		// Ensure "datetime" appears inside dimensions { ... } of r2StorageAdaptiveGroups, not just filter.
+		dimsIdx := strings.LastIndex(queryStr, "dimensions")
+		if dimsIdx < storageIdx || !strings.Contains(queryStr[dimsIdx:], "datetime") {
+			t.Fatalf("expected r2StorageAdaptiveGroups dimensions block to include datetime, got:\n%s", queryStr)
+		}
 		if vars["accountTag"] != "acc-123456" {
 			t.Fatalf("accountTag=%v, want acc-123456", vars["accountTag"])
 		}
@@ -263,6 +276,69 @@ func TestGraphQLAnalyticsParsing(t *testing.T) {
 			if _, err := client.FetchMonthlyUsage(context.Background(), "acc-123456", "cf-token", "my-bucket", fixedNow); err == nil {
 				t.Fatalf("expected error for mode %q, got nil", errMode)
 			}
+		}
+	})
+
+	t.Run("latest_rfc3339_storage_snapshot_wins_even_when_smaller_or_varying_tz_and_fractional_seconds", func(t *testing.T) {
+		client := newInMemoryGraphQLClient(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"data": {
+					"viewer": {
+						"accounts": [
+							{
+								"r2OperationsAdaptiveGroups": [],
+								"r2StorageAdaptiveGroups": [
+									{
+										"max": {"payloadSize": 8500000000, "metadataSize": 50000},
+										"dimensions": {"bucketName": "cleared-other-bucket", "datetime": "2026-11-30T23:00:00Z"}
+									},
+									{
+										"max": {"payloadSize": 0, "metadataSize": 0},
+										"dimensions": {"bucketName": "cleared-other-bucket", "datetime": "2026-12-01T01:00:00Z"}
+									},
+									{
+										"max": {"payloadSize": 9000000000, "metadataSize": 0},
+										"dimensions": {"bucketName": "frac-other-bucket", "datetime": "2026-12-01T02:00:00Z"}
+									},
+									{
+										"max": {"payloadSize": 100, "metadataSize": 0},
+										"dimensions": {"bucketName": "frac-other-bucket", "datetime": "2026-12-01T02:00:00.500Z"}
+									},
+									{
+										"max": {"payloadSize": 7000000000, "metadataSize": 0},
+										"dimensions": {"bucketName": "tz-other-bucket", "datetime": "2026-12-01T03:00:00+02:00"}
+									},
+									{
+										"max": {"payloadSize": 250, "metadataSize": 0},
+										"dimensions": {"bucketName": "tz-other-bucket", "datetime": "2026-12-01T01:30:00Z"}
+									},
+									{
+										"max": {"payloadSize": 6000000000, "metadataSize": 0},
+										"dimensions": {"bucketName": "my-bucket", "datetime": "2026-12-01T00:15:00Z"}
+									},
+									{
+										"max": {"payloadSize": 400, "metadataSize": 0},
+										"dimensions": {"bucketName": "my-bucket", "datetime": "2026-12-01T02:15:00Z"}
+									}
+								]
+							}
+						]
+					}
+				}
+			}`))
+		})
+
+		got, err := client.FetchMonthlyUsage(context.Background(), "acc-123456", "cf-token", "my-bucket", fixedNow)
+		if err != nil {
+			t.Fatalf("FetchMonthlyUsage error: %v", err)
+		}
+		// Latest snapshots: cleared-other-bucket=0, frac-other-bucket=100, tz-other-bucket=250 -> OtherBucketsBytes=350
+		if got.OtherBucketsBytes != 350 {
+			t.Fatalf("OtherBucketsBytes=%d, want 350 (latest timestamped snapshots must override older deleted peaks)", got.OtherBucketsBytes)
+		}
+		if got.ThisBucketGraphQLBytes != 400 {
+			t.Fatalf("ThisBucketGraphQLBytes=%d, want 400", got.ThisBucketGraphQLBytes)
 		}
 	})
 }
