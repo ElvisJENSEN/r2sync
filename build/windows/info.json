@@ -1,0 +1,15 @@
+{
+	"fixed": {
+		"file_version": "{{.Info.ProductVersion}}"
+	},
+	"info": {
+		"0000": {
+			"ProductVersion": "{{.Info.ProductVersion}}",
+			"CompanyName": "{{.Info.CompanyName}}",
+			"FileDescription": "R2 跨国文件中转同步 (Cloudflare R2 Free-Tier Relay)",
+			"LegalCopyright": "Copyright (c) 2026 r2sync",
+			"ProductName": "R2 跨国文件中转同步",
+			"Comments": "Single-file end-to-end file relay over Cloudflare R2 free tier"
+		}
+	}
+}
