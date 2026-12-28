@@ -1,0 +1,1335 @@
+package r2
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"syncfiles/internal/config"
+)
+
+type fakeStoredObject struct {
+	data         []byte
+	metadata     map[string]string
+	etag         string
+	lastModified time.Time
+}
+
+type fakeMultipartState struct {
+	key       string
+	uploadID  string
+	metadata  map[string]string
+	initiated time.Time
+	parts     map[int32][]byte
+	partETags map[int32]string
+}
+
+type rangeCall struct {
+	key    string
+	offset int64
+	length int64
+}
+
+type fakeRawS3 struct {
+	mu sync.Mutex
+
+	objects    map[string]*fakeStoredObject
+	multiparts map[string]*fakeMultipartState
+	nextSeq    int
+
+	putSingleCalls         int
+	createMultipartCalls   int
+	uploadPartCalls        int
+	completeMultipartCalls int
+	abortMultipartCalls    int
+	deleteObjectCalls      int
+	headObjectCalls        int
+	listObjectsPages       int64
+	listMultipartPages     int64
+	getRangeCalls          []rangeCall
+
+	uploadPartHook func(key, uploadID string, partNumber int32, attempt int) error
+	getRangeHook   func(key string, offset, length int64, callIndex int) error
+	partAttempts   map[int32]int
+}
+
+func newFakeRawS3() *fakeRawS3 {
+	return &fakeRawS3{
+		objects:        make(map[string]*fakeStoredObject),
+		multiparts:     make(map[string]*fakeMultipartState),
+		listObjectsPages:   1,
+		listMultipartPages: 1,
+		partAttempts:   make(map[int32]int),
+	}
+}
+
+func cloneMetaMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[strings.ToLower(k)] = v
+	}
+	return out
+}
+
+func (f *fakeRawS3) PutSingle(ctx context.Context, key string, body io.Reader, size int64, metadata map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) != size {
+		return fmt.Errorf("PutSingle size mismatch: header=%d actual=%d", size, len(data))
+	}
+
+	sum := sha256.Sum256(data)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putSingleCalls++
+	f.objects[key] = &fakeStoredObject{
+		data:         data,
+		metadata:     cloneMetaMap(metadata),
+		etag:         hex.EncodeToString(sum[:8]),
+		lastModified: time.Now().UTC(),
+	}
+	return nil
+}
+
+func (f *fakeRawS3) CreateMultipart(ctx context.Context, key string, metadata map[string]string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createMultipartCalls++
+	f.nextSeq++
+	uploadID := fmt.Sprintf("mpu-%d", f.nextSeq)
+	f.multiparts[uploadID] = &fakeMultipartState{
+		key:       key,
+		uploadID:  uploadID,
+		metadata:  cloneMetaMap(metadata),
+		initiated: time.Now().UTC(),
+		parts:     make(map[int32][]byte),
+		partETags: make(map[int32]string),
+	}
+	return uploadID, nil
+}
+
+func (f *fakeRawS3) UploadPart(ctx context.Context, key, uploadID string, partNumber int32, body io.Reader, size int64) (string, error) {
+	f.mu.Lock()
+	f.uploadPartCalls++
+	f.partAttempts[partNumber]++
+	attempt := f.partAttempts[partNumber]
+	hook := f.uploadPartHook
+	f.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	// Read some bytes before checking hook to exercise partial-read rollback on retry.
+	buf := make([]byte, 0, size)
+	tmp := make([]byte, 256)
+	hookChecked := false
+	for {
+		if !hookChecked && len(buf) > 0 && hook != nil {
+			hookChecked = true
+			if err := hook(key, uploadID, partNumber, attempt); err != nil {
+				return "", err
+			}
+		}
+		n, rerr := body.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return "", rerr
+		}
+	}
+	if !hookChecked && hook != nil {
+		if err := hook(key, uploadID, partNumber, attempt); err != nil {
+			return "", err
+		}
+	}
+	if int64(len(buf)) != size {
+		return "", fmt.Errorf("UploadPart size mismatch: expected=%d got=%d", size, len(buf))
+	}
+
+	sum := sha256.Sum256(buf)
+	etag := fmt.Sprintf("etag-part-%d-%s", partNumber, hex.EncodeToString(sum[:4]))
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	mpu, ok := f.multiparts[uploadID]
+	if !ok || mpu.key != key {
+		return "", errors.New("NoSuchUpload")
+	}
+	mpu.parts[partNumber] = buf
+	mpu.partETags[partNumber] = etag
+	return etag, nil
+}
+
+func (f *fakeRawS3) CompleteMultipart(ctx context.Context, key, uploadID string, parts []CompletedPart) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.completeMultipartCalls++
+
+	mpu, ok := f.multiparts[uploadID]
+	if !ok || mpu.key != key {
+		return errors.New("NoSuchUpload")
+	}
+	if len(parts) == 0 {
+		return errors.New("CompleteMultipart called with zero parts")
+	}
+
+	var combined bytes.Buffer
+	var prev int32
+	for _, p := range parts {
+		if p.PartNumber <= prev {
+			return fmt.Errorf("parts not strictly ascending: %d after %d", p.PartNumber, prev)
+		}
+		prev = p.PartNumber
+		data, exists := mpu.parts[p.PartNumber]
+		if !exists || mpu.partETags[p.PartNumber] != p.ETag {
+			return fmt.Errorf("invalid part %d or etag %q", p.PartNumber, p.ETag)
+		}
+		combined.Write(data)
+	}
+
+	raw := combined.Bytes()
+	sum := sha256.Sum256(raw)
+	f.objects[key] = &fakeStoredObject{
+		data:         append([]byte(nil), raw...),
+		metadata:     cloneMetaMap(mpu.metadata),
+		etag:         fmt.Sprintf("%s-%d", hex.EncodeToString(sum[:8]), len(parts)),
+		lastModified: time.Now().UTC(),
+	}
+	delete(f.multiparts, uploadID)
+	return nil
+}
+
+func (f *fakeRawS3) AbortMultipart(ctx context.Context, key, uploadID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.abortMultipartCalls++
+	delete(f.multiparts, uploadID)
+	return nil
+}
+
+func (f *fakeRawS3) ListMultipartOlderThan(ctx context.Context, prefix string, cutoff time.Time) ([]MultipartUploadInfo, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []MultipartUploadInfo
+	for _, mpu := range f.multiparts {
+		if prefix != "" && !strings.HasPrefix(mpu.key, prefix) {
+			continue
+		}
+		if !mpu.initiated.After(cutoff) {
+			out = append(out, MultipartUploadInfo{
+				Key:       mpu.key,
+				UploadID:  mpu.uploadID,
+				Initiated: mpu.initiated,
+			})
+		}
+	}
+	return out, f.listMultipartPages, nil
+}
+
+func (f *fakeRawS3) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.getRangeCalls = append(f.getRangeCalls, rangeCall{key: key, offset: offset, length: length})
+	callIdx := len(f.getRangeCalls)
+	hook := f.getRangeHook
+	obj, exists := f.objects[key]
+	f.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(key, offset, length, callIdx); err != nil {
+			return nil, err
+		}
+	}
+	if !exists {
+		return nil, fmt.Errorf("%s: %w", key, ErrObjectNotFound)
+	}
+	if offset < 0 {
+		return nil, fmt.Errorf("negative offset %d", offset)
+	}
+	if length <= 0 {
+		// Full object GET without Range header (critical for 0 B objects and ledger files).
+		if offset != 0 {
+			return nil, fmt.Errorf("full GET expects offset 0, got %d", offset)
+		}
+		return io.NopCloser(bytes.NewReader(append([]byte(nil), obj.data...))), nil
+	}
+	if offset >= int64(len(obj.data)) {
+		return nil, fmt.Errorf("InvalidRange: offset=%d len=%d", offset, len(obj.data))
+	}
+	end := offset + length
+	if end > int64(len(obj.data)) {
+		end = int64(len(obj.data))
+	}
+	slice := append([]byte(nil), obj.data[offset:end]...)
+	return io.NopCloser(bytes.NewReader(slice)), nil
+}
+
+func (f *fakeRawS3) HeadObject(ctx context.Context, key string) (ObjectMeta, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectMeta{}, false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.headObjectCalls++
+	obj, exists := f.objects[key]
+	if !exists {
+		return ObjectMeta{}, false, nil
+	}
+	mtime, _ := strconv.ParseInt(obj.metadata["mtime"], 10, 64)
+	return ObjectMeta{
+		Key:          key,
+		Size:         int64(len(obj.data)),
+		SHA256:       obj.metadata["sha256"],
+		OrigMtime:    mtime,
+		LastModified: obj.lastModified,
+		ETag:         obj.etag,
+	}, true, nil
+}
+
+func (f *fakeRawS3) ListObjects(ctx context.Context, prefix string) ([]ObjectMeta, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := make([]string, 0, len(f.objects))
+	for k := range f.objects {
+		if prefix == "" || strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]ObjectMeta, 0, len(keys))
+	for _, k := range keys {
+		obj := f.objects[k]
+		rel := k
+		if prefix != "" {
+			rel = strings.TrimPrefix(k, prefix)
+		}
+		out = append(out, ObjectMeta{
+			Key:          k,
+			RelPath:      rel,
+			Size:         int64(len(obj.data)),
+			LastModified: obj.lastModified,
+			ETag:         obj.etag,
+		})
+	}
+	return out, f.listObjectsPages, nil
+}
+
+func (f *fakeRawS3) DeleteObject(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteObjectCalls++
+	delete(f.objects, key)
+	return nil
+}
+
+func deterministicBytes(n int, seed byte) ([]byte, string) {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte((i*31 + int(seed)) & 0xff)
+	}
+	sum := sha256.Sum256(b)
+	return b, hex.EncodeToString(sum[:])
+}
+
+func TestComputeFileSHA256StreamingAndCancel(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. 0 B empty file
+	emptyPath := filepath.Join(dir, "empty.bin")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+	var lastDone, lastTotal int64 = -1, -1
+	gotHex, gotSize, err := ComputeFileSHA256(context.Background(), emptyPath, func(done, total int64) {
+		lastDone, lastTotal = done, total
+	})
+	if err != nil {
+		t.Fatalf("ComputeFileSHA256(0B) error: %v", err)
+	}
+	_, wantEmptyHex := deterministicBytes(0, 0)
+	if gotHex != wantEmptyHex || gotSize != 0 {
+		t.Fatalf("0B hash=(%s, %d), want (%s, 0)", gotHex, gotSize, wantEmptyHex)
+	}
+	if lastDone != 0 || lastTotal != 0 {
+		t.Fatalf("0B progress=(%d, %d), want (0, 0)", lastDone, lastTotal)
+	}
+
+	// 2. Multi-chunk 2.5 MiB file
+	payload, wantHex := deterministicBytes(2*1024*1024+512*1024, 7)
+	bigPath := filepath.Join(dir, "big.bin")
+	if err := os.WriteFile(bigPath, payload, 0o600); err != nil {
+		t.Fatalf("write big file: %v", err)
+	}
+	var events int
+	var prevDone int64
+	gotHex, gotSize, err = ComputeFileSHA256(context.Background(), bigPath, func(done, total int64) {
+		events++
+		if done < prevDone || total != int64(len(payload)) {
+			t.Errorf("non-monotonic progress: done=%d prev=%d total=%d", done, prevDone, total)
+		}
+		prevDone = done
+	})
+	if err != nil {
+		t.Fatalf("ComputeFileSHA256(2.5MiB) error: %v", err)
+	}
+	if gotHex != wantHex || gotSize != int64(len(payload)) {
+		t.Fatalf("hash=(%s, %d), want (%s, %d)", gotHex, gotSize, wantHex, len(payload))
+	}
+	if events < 2 || prevDone != int64(len(payload)) {
+		t.Fatalf("expected multi-step progress ending at %d, got events=%d last=%d", len(payload), events, prevDone)
+	}
+
+	// 3. Context cancellation mid-stream
+	ctx, cancel := context.WithCancel(context.Background())
+	_, _, err = ComputeFileSHA256(ctx, bigPath, func(done, total int64) {
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestUploadBoundarySizes(t *testing.T) {
+	const testPartSize = 1024
+
+	cases := []struct {
+		name               string
+		size               int
+		wantPutSingle      int
+		wantCreateMPU      int
+		wantUploadParts    int
+		wantCompleteMPU    int
+		wantClassAOps      int64
+	}{
+		{
+			name:          "0B_single_put",
+			size:          0,
+			wantPutSingle: 1,
+			wantClassAOps: 1,
+		},
+		{
+			name:          "1024B_exact_part_threshold_single_put",
+			size:          1024,
+			wantPutSingle: 1,
+			wantClassAOps: 1,
+		},
+		{
+			name:            "1025B_multipart_two_parts",
+			size:            1025,
+			wantCreateMPU:   1,
+			wantUploadParts: 2,
+			wantCompleteMPU: 1,
+			wantClassAOps:   4,
+		},
+		{
+			name:            "2048B_exact_multiple_no_extra_empty_part",
+			size:            2048,
+			wantCreateMPU:   1,
+			wantUploadParts: 2,
+			wantCompleteMPU: 1,
+			wantClassAOps:   4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data, shaHex := deterministicBytes(tc.size, 19)
+			localPath := filepath.Join(dir, "sample.bin")
+			if err := os.WriteFile(localPath, data, 0o600); err != nil {
+				t.Fatalf("write file: %v", err)
+			}
+
+			fake := newFakeRawS3()
+			var classA, classB atomic.Int64
+			tm := NewTransferManager(fake, testPartSize, func(a, b int64) {
+				classA.Add(a)
+				classB.Add(b)
+			})
+
+			const mtimeUnix int64 = 1766912000
+			key := "sync-relay/files/sub/sample.bin"
+			var maxProgress int64 = -1
+			err := tm.UploadFile(context.Background(), localPath, key, shaHex, mtimeUnix, func(ev ProgressEvent) {
+				if ev.BytesDone > maxProgress {
+					maxProgress = ev.BytesDone
+				}
+			})
+			if err != nil {
+				t.Fatalf("UploadFile(%d B) failed: %v", tc.size, err)
+			}
+
+			if fake.putSingleCalls != tc.wantPutSingle {
+				t.Fatalf("PutSingle calls=%d, want %d", fake.putSingleCalls, tc.wantPutSingle)
+			}
+			if fake.createMultipartCalls != tc.wantCreateMPU {
+				t.Fatalf("CreateMultipart calls=%d, want %d", fake.createMultipartCalls, tc.wantCreateMPU)
+			}
+			if fake.uploadPartCalls != tc.wantUploadParts {
+				t.Fatalf("UploadPart calls=%d, want %d", fake.uploadPartCalls, tc.wantUploadParts)
+			}
+			if fake.completeMultipartCalls != tc.wantCompleteMPU {
+				t.Fatalf("CompleteMultipart calls=%d, want %d", fake.completeMultipartCalls, tc.wantCompleteMPU)
+			}
+			if fake.abortMultipartCalls != 0 {
+				t.Fatalf("AbortMultipart calls=%d, want 0", fake.abortMultipartCalls)
+			}
+			if classA.Load() != tc.wantClassAOps || classB.Load() != 0 {
+				t.Fatalf("ops=(A:%d, B:%d), want (A:%d, B:0)", classA.Load(), classB.Load(), tc.wantClassAOps)
+			}
+			if maxProgress != int64(tc.size) {
+				t.Fatalf("maxProgress=%d, want %d", maxProgress, tc.size)
+			}
+
+			stored, ok := fake.objects[key]
+			if !ok {
+				t.Fatalf("expected object %q in fake R2", key)
+			}
+			if !bytes.Equal(stored.data, data) {
+				t.Fatalf("stored payload mismatch: got %d B, want %d B", len(stored.data), len(data))
+			}
+			if stored.metadata["sha256"] != shaHex {
+				t.Fatalf("metadata sha256=%q, want %q", stored.metadata["sha256"], shaHex)
+			}
+			if stored.metadata["size"] != strconv.Itoa(tc.size) {
+				t.Fatalf("metadata size=%q, want %q", stored.metadata["size"], strconv.Itoa(tc.size))
+			}
+			if stored.metadata["mtime"] != strconv.FormatInt(mtimeUnix, 10) {
+				t.Fatalf("metadata mtime=%q, want %q", stored.metadata["mtime"], strconv.FormatInt(mtimeUnix, 10))
+			}
+		})
+	}
+}
+
+func TestUploadFailureAbortsMultipart(t *testing.T) {
+	const testPartSize = 1024
+	data, shaHex := deterministicBytes(2500, 33) // 3 parts: 1024, 1024, 452
+
+	t.Run("transient_failure_retries_and_counts_retry_ops", func(t *testing.T) {
+		dir := t.TempDir()
+		localPath := filepath.Join(dir, "transient.bin")
+		if err := os.WriteFile(localPath, data, 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+
+		fake := newFakeRawS3()
+		fake.uploadPartHook = func(key, uploadID string, partNumber int32, attempt int) error {
+			if partNumber == 2 && attempt <= 2 {
+				return errors.New("simulated transient network reset")
+			}
+			return nil
+		}
+
+		var classA, classB atomic.Int64
+		tm := NewTransferManager(fake, testPartSize, func(a, b int64) {
+			classA.Add(a)
+			classB.Add(b)
+		})
+		tm.retryBackoff = 2 * time.Millisecond
+
+		var finalDone int64
+		err := tm.UploadFile(context.Background(), localPath, "sync-relay/files/transient.bin", shaHex, 1700000000, func(ev ProgressEvent) {
+			finalDone = ev.BytesDone
+		})
+		if err != nil {
+			t.Fatalf("expected transient failure to recover, got: %v", err)
+		}
+		if fake.abortMultipartCalls != 0 {
+			t.Fatalf("AbortMultipart calls=%d, want 0", fake.abortMultipartCalls)
+		}
+		if len(fake.multiparts) != 0 {
+			t.Fatalf("orphan multiparts=%d, want 0", len(fake.multiparts))
+		}
+		// 1 Create + (1 + 3 + 1) UploadPart attempts + 1 Complete = 7 Class A ops
+		if classA.Load() != 7 || classB.Load() != 0 {
+			t.Fatalf("ops=(A:%d, B:%d), want (A:7, B:0)", classA.Load(), classB.Load())
+		}
+		if finalDone != int64(len(data)) {
+			t.Fatalf("final progress=%d, want exact %d (rollback on retry)", finalDone, len(data))
+		}
+	})
+
+	t.Run("permanent_failure_aborts_multipart_with_zero_orphans", func(t *testing.T) {
+		dir := t.TempDir()
+		localPath := filepath.Join(dir, "permfail.bin")
+		if err := os.WriteFile(localPath, data, 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+
+		fake := newFakeRawS3()
+		fake.uploadPartHook = func(key, uploadID string, partNumber int32, attempt int) error {
+			if partNumber == 2 {
+				return errors.New("permanent upstream 500")
+			}
+			return nil
+		}
+
+		var classA atomic.Int64
+		tm := NewTransferManager(fake, testPartSize, func(a, _ int64) {
+			classA.Add(a)
+		})
+		tm.retryBackoff = 2 * time.Millisecond
+
+		err := tm.UploadFile(context.Background(), localPath, "sync-relay/files/permfail.bin", shaHex, 1700000000, nil)
+		if err == nil {
+			t.Fatal("expected permanent failure error, got nil")
+		}
+		if fake.abortMultipartCalls != 1 {
+			t.Fatalf("AbortMultipart calls=%d, want 1", fake.abortMultipartCalls)
+		}
+		if len(fake.multiparts) != 0 {
+			t.Fatalf("orphan multiparts=%d, want 0", len(fake.multiparts))
+		}
+		if _, exists := fake.objects["sync-relay/files/permfail.bin"]; exists {
+			t.Fatal("failed multipart object must not be committed")
+		}
+		// Part 2 attempted 1 + MaxPartRetries = 4 times + CreateMultipart (1) + other parts >= 6 Class A ops
+		if classA.Load() < int64(1+1+MaxPartRetries) {
+			t.Fatalf("expected all retry Class A ops counted, got %d", classA.Load())
+		}
+	})
+
+	t.Run("context_cancel_still_aborts_multipart", func(t *testing.T) {
+		dir := t.TempDir()
+		localPath := filepath.Join(dir, "cancel.bin")
+		if err := os.WriteFile(localPath, data, 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		fake := newFakeRawS3()
+		fake.uploadPartHook = func(key, uploadID string, partNumber int32, attempt int) error {
+			if partNumber == 2 {
+				cancel()
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		tm := NewTransferManager(fake, testPartSize, nil)
+		tm.retryBackoff = 2 * time.Millisecond
+
+		err := tm.UploadFile(ctx, localPath, "sync-relay/files/cancel.bin", shaHex, 1700000000, nil)
+		if err == nil {
+			t.Fatal("expected cancellation error, got nil")
+		}
+		if fake.abortMultipartCalls != 1 {
+			t.Fatalf("AbortMultipart must succeed even after ctx cancel; calls=%d, want 1", fake.abortMultipartCalls)
+		}
+		if len(fake.multiparts) != 0 {
+			t.Fatalf("orphan multiparts=%d, want 0", len(fake.multiparts))
+		}
+	})
+}
+
+func TestDownloadResumeAndStalePartInvalidation(t *testing.T) {
+	const testPartSize = 1024
+
+	t.Run("resume_interrupted_download_and_0B_without_range", func(t *testing.T) {
+		syncRoot := t.TempDir()
+		fake := newFakeRawS3()
+
+		payload, shaHex := deterministicBytes(2500, 42) // 3 chunks: 0..1023, 1024..2047, 2048..2499
+		key := "sync-relay/files/nested/video.mp4"
+		const origMtime int64 = 1760000123
+		fake.objects[key] = &fakeStoredObject{
+			data: payload,
+			metadata: map[string]string{
+				"sha256": shaHex,
+				"size":   strconv.Itoa(len(payload)),
+				"mtime":  strconv.FormatInt(origMtime, 10),
+			},
+		}
+
+		// Fail on the 2nd GetRange call (offset=1024) so chunk 1 (1024 B) is persisted to .r2sync.part
+		failSecondChunk := true
+		fake.getRangeHook = func(_ string, offset, _ int64, _ int) error {
+			if failSecondChunk && offset == 1024 {
+				return errors.New("simulated connection drop mid-download")
+			}
+			return nil
+		}
+
+		var classA, classB atomic.Int64
+		tm := NewTransferManager(fake, testPartSize, func(a, b int64) {
+			classA.Add(a)
+			classB.Add(b)
+		})
+
+		obj := ObjectMeta{
+			Key:       key,
+			RelPath:   "nested/video.mp4",
+			Size:      int64(len(payload)),
+			SHA256:    shaHex,
+			OrigMtime: origMtime,
+		}
+
+		// 1st attempt: interrupted after chunk 1
+		if _, err := tm.DownloadAndCleanup(context.Background(), obj, syncRoot, nil); err == nil {
+			t.Fatal("expected first download attempt to fail mid-download")
+		}
+		dstPath := filepath.Join(syncRoot, "nested", "video.mp4")
+		partPath := dstPath + ".r2sync.part"
+		metaPath := dstPath + ".r2sync.part.meta"
+
+		partInfo, err := os.Stat(partPath)
+		if err != nil || partInfo.Size() != 1024 {
+			t.Fatalf("expected 1024-byte .r2sync.part on disk, stat=(%v, err=%v)", partInfo, err)
+		}
+		if _, err := os.Stat(metaPath); err != nil {
+			t.Fatalf("expected .r2sync.part.meta on disk: %v", err)
+		}
+		if fake.deleteObjectCalls != 0 {
+			t.Fatalf("DeleteObject must not run on interrupted download, calls=%d", fake.deleteObjectCalls)
+		}
+
+		// 2nd attempt: clear failure and resume strictly from byte 1024
+		failSecondChunk = false
+		beforeCalls := len(fake.getRangeCalls)
+		gotPath, err := tm.DownloadAndCleanup(context.Background(), obj, syncRoot, nil)
+		if err != nil {
+			t.Fatalf("resumed DownloadAndCleanup failed: %v", err)
+		}
+		if gotPath != dstPath {
+			t.Fatalf("returned dstPath=%q, want %q", gotPath, dstPath)
+		}
+
+		resumedCalls := fake.getRangeCalls[beforeCalls:]
+		if len(resumedCalls) != 2 || resumedCalls[0].offset != 1024 || resumedCalls[1].offset != 2048 {
+			t.Fatalf("expected resumed GetRange strictly at offsets [1024, 2048], got %+v", resumedCalls)
+		}
+
+		gotBytes, err := os.ReadFile(dstPath)
+		if err != nil || !bytes.Equal(gotBytes, payload) {
+			t.Fatalf("downloaded file mismatch (err=%v, len=%d)", err, len(gotBytes))
+		}
+		st, err := os.Stat(dstPath)
+		if err != nil || st.ModTime().Unix() != origMtime {
+			t.Fatalf("expected mtime=%d, got %v (err=%v)", origMtime, st, err)
+		}
+		if _, err := os.Stat(partPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf(".r2sync.part should be renamed away, err=%v", err)
+		}
+		if _, err := os.Stat(metaPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf(".r2sync.part.meta should be removed, err=%v", err)
+		}
+		if fake.deleteObjectCalls != 1 {
+			t.Fatalf("DeleteObject calls=%d, want 1", fake.deleteObjectCalls)
+		}
+		if _, stillThere := fake.objects[key]; stillThere {
+			t.Fatal("remote object should be deleted after verified download")
+		}
+
+		// Verify 0 B download sends full GET (length <= 0, no invalid Range: bytes=0--1)
+		emptyBytes, emptySHA := deterministicBytes(0, 0)
+		emptyKey := "sync-relay/files/zero.txt"
+		fake.objects[emptyKey] = &fakeStoredObject{
+			data: emptyBytes,
+			metadata: map[string]string{
+				"sha256": emptySHA,
+				"size":   "0",
+			},
+		}
+		beforeZero := len(fake.getRangeCalls)
+		zeroDst, err := tm.DownloadAndCleanup(context.Background(), ObjectMeta{
+			Key:     emptyKey,
+			RelPath: "zero.txt",
+			Size:    0,
+			SHA256:  emptySHA,
+		}, syncRoot, nil)
+		if err != nil {
+			t.Fatalf("0B DownloadAndCleanup failed: %v", err)
+		}
+		zeroCalls := fake.getRangeCalls[beforeZero:]
+		if len(zeroCalls) != 1 || zeroCalls[0].offset != 0 || zeroCalls[0].length > 0 {
+			t.Fatalf("0B download must call GetRange without positive Range length, got %+v", zeroCalls)
+		}
+		zeroInfo, err := os.Stat(zeroDst)
+		if err != nil || zeroInfo.Size() != 0 {
+			t.Fatalf("expected 0B destination file, got (%v, %v)", zeroInfo, err)
+		}
+	})
+
+	t.Run("stale_part_discarded_when_resyncing_new_version_over_existing_file", func(t *testing.T) {
+		syncRoot := t.TempDir()
+		fake := newFakeRawS3()
+		tm := NewTransferManager(fake, testPartSize, nil)
+
+		dstPath := filepath.Join(syncRoot, "docs", "report.bin")
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		// Existing local destination file from an earlier sync
+		if err := os.WriteFile(dstPath, []byte("existing-version-1"), 0o644); err != nil {
+			t.Fatalf("write existing dst: %v", err)
+		}
+
+		// Stale .r2sync.part + .r2sync.part.meta left behind from an aborted old version (same size 2500, different SHA!)
+		oldPayload, oldSHA := deterministicBytes(2500, 11)
+		newPayload, newSHA := deterministicBytes(2500, 99)
+		if err := os.WriteFile(dstPath+".r2sync.part", oldPayload[:1024], 0o644); err != nil {
+			t.Fatalf("write stale part: %v", err)
+		}
+		staleMeta, _ := json.Marshal(map[string]any{
+			"sha256": oldSHA,
+			"size":   len(oldPayload),
+		})
+		if err := os.WriteFile(dstPath+".r2sync.part.meta", staleMeta, 0o644); err != nil {
+			t.Fatalf("write stale meta: %v", err)
+		}
+
+		key := "sync-relay/files/docs/report.bin"
+		fake.objects[key] = &fakeStoredObject{
+			data: newPayload,
+			metadata: map[string]string{
+				"sha256": newSHA,
+				"size":   strconv.Itoa(len(newPayload)),
+			},
+		}
+
+		gotPath, err := tm.DownloadAndCleanup(context.Background(), ObjectMeta{
+			Key:     key,
+			RelPath: "docs/report.bin",
+			Size:    int64(len(newPayload)),
+			SHA256:  newSHA,
+		}, syncRoot, nil)
+		if err != nil {
+			t.Fatalf("DownloadAndCleanup over existing file failed: %v", err)
+		}
+		if gotPath != dstPath {
+			t.Fatalf("dstPath=%q, want %q", gotPath, dstPath)
+		}
+		if len(fake.getRangeCalls) != 3 || fake.getRangeCalls[0].offset != 0 {
+			t.Fatalf("stale .part must be discarded and re-downloaded from byte 0; calls=%+v", fake.getRangeCalls)
+		}
+		gotBytes, err := os.ReadFile(dstPath)
+		if err != nil || !bytes.Equal(gotBytes, newPayload) {
+			t.Fatalf("destination file was not replaced with new payload (err=%v)", err)
+		}
+		if fake.deleteObjectCalls != 1 {
+			t.Fatalf("DeleteObject calls=%d, want 1", fake.deleteObjectCalls)
+		}
+	})
+}
+
+func TestDownloadChecksumMismatchPreservesExistingAndRemote(t *testing.T) {
+	syncRoot := t.TempDir()
+	fake := newFakeRawS3()
+	tm := NewTransferManager(fake, 1024, nil)
+
+	dstPath := filepath.Join(syncRoot, "important.dat")
+	originalLocal := []byte("intact-existing-local-file-contents")
+	if err := os.WriteFile(dstPath, originalLocal, 0o644); err != nil {
+		t.Fatalf("write existing local file: %v", err)
+	}
+
+	goodPayload, expectedSHA := deterministicBytes(1800, 55)
+	corruptedRemote := append([]byte(nil), goodPayload...)
+	corruptedRemote[900] ^= 0xff
+
+	key := "sync-relay/files/important.dat"
+	fake.objects[key] = &fakeStoredObject{
+		data: corruptedRemote,
+		metadata: map[string]string{
+			"sha256": expectedSHA,
+			"size":   strconv.Itoa(len(corruptedRemote)),
+		},
+	}
+
+	_, err := tm.DownloadAndCleanup(context.Background(), ObjectMeta{
+		Key:     key,
+		RelPath: "important.dat",
+		Size:    int64(len(corruptedRemote)),
+		SHA256:  expectedSHA,
+	}, syncRoot, nil)
+	if err == nil {
+		t.Fatal("expected SHA-256 checksum mismatch error, got nil")
+	}
+	if len(fake.getRangeCalls) == 0 {
+		t.Fatalf("expected download range fetch before checksum verification, got 0 calls (err=%v)", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "sha256") && !strings.Contains(strings.ToLower(err.Error()), "checksum") {
+		t.Fatalf("expected checksum mismatch error message, got: %v", err)
+	}
+
+	afterLocal, err := os.ReadFile(dstPath)
+	if err != nil || !bytes.Equal(afterLocal, originalLocal) {
+		t.Fatalf("existing local file must remain untouched; got %q (err=%v)", string(afterLocal), err)
+	}
+	if _, err := os.Stat(dstPath + ".r2sync.part"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupted .r2sync.part must be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(dstPath + ".r2sync.part.meta"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupted .r2sync.part.meta must be removed, stat err=%v", err)
+	}
+	if fake.deleteObjectCalls != 0 {
+		t.Fatalf("DeleteObject must NOT be called on checksum mismatch, calls=%d", fake.deleteObjectCalls)
+	}
+	if _, stillOnR2 := fake.objects[key]; !stillOnR2 {
+		t.Fatal("remote object on R2 must be preserved when checksum fails")
+	}
+}
+
+func TestDownloadRejectsPathTraversal(t *testing.T) {
+	parentDir := t.TempDir()
+	syncRoot := filepath.Join(parentDir, "syncroot")
+	if err := os.MkdirAll(syncRoot, 0o755); err != nil {
+		t.Fatalf("mkdir syncRoot: %v", err)
+	}
+
+	fake := newFakeRawS3()
+	data, shaHex := deterministicBytes(64, 1)
+	fake.objects["sync-relay/files/escape.bin"] = &fakeStoredObject{
+		data:     data,
+		metadata: map[string]string{"sha256": shaHex, "size": "64"},
+	}
+
+	var opsCount atomic.Int64
+	tm := NewTransferManager(fake, 1024, func(a, b int64) {
+		opsCount.Add(a + b)
+	})
+
+	maliciousPaths := []string{
+		"../escape.bin",
+		"..\\escape.bin",
+		"sub/../../escape.bin",
+		"sub\\..\\..\\escape.bin",
+		"/etc/passwd",
+		"\\Windows\\System32\\drivers\\etc\\hosts",
+		"",
+		".",
+		"..",
+	}
+
+	for _, badRel := range maliciousPaths {
+		_, err := tm.DownloadAndCleanup(context.Background(), ObjectMeta{
+			Key:     "sync-relay/files/escape.bin",
+			RelPath: badRel,
+			Size:    64,
+			SHA256:  shaHex,
+		}, syncRoot, nil)
+		if err == nil {
+			t.Fatalf("expected RelPath %q to be rejected, got nil error", badRel)
+		}
+		if strings.Contains(err.Error(), "not implemented") {
+			t.Fatalf("path traversal validation not implemented yet for %q: %v", badRel, err)
+		}
+	}
+
+	if len(fake.getRangeCalls) != 0 || fake.headObjectCalls != 0 || fake.deleteObjectCalls != 0 || opsCount.Load() != 0 {
+		t.Fatalf("path traversal must fail before touching R2: ranges=%d heads=%d deletes=%d ops=%d",
+			len(fake.getRangeCalls), fake.headObjectCalls, fake.deleteObjectCalls, opsCount.Load())
+	}
+	if _, err := os.Stat(filepath.Join(parentDir, "escape.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("escaped file must not exist outside syncRoot: %v", err)
+	}
+}
+
+func TestCleanupStaleMultipartAndRemoteLedger(t *testing.T) {
+	fake := newFakeRawS3()
+	fake.listMultipartPages = 2
+
+	now := time.Now().UTC()
+	fake.multiparts["old-1"] = &fakeMultipartState{
+		key:       "sync-relay/files/old.bin",
+		uploadID:  "old-1",
+		initiated: now.Add(-3 * time.Hour),
+	}
+	fake.multiparts["fresh-1"] = &fakeMultipartState{
+		key:       "sync-relay/files/fresh.bin",
+		uploadID:  "fresh-1",
+		initiated: now.Add(-10 * time.Minute),
+	}
+
+	var classA, classB int64
+	tm := NewTransferManager(fake, 1024, func(a, b int64) {
+		classA += a
+		classB += b
+	})
+
+	aborted, err := tm.CleanupStaleMultipart(context.Background(), "sync-relay/", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupStaleMultipart failed: %v", err)
+	}
+	if aborted != 1 {
+		t.Fatalf("aborted=%d, want 1", aborted)
+	}
+	if _, exists := fake.multiparts["old-1"]; exists {
+		t.Fatal("stale upload old-1 should have been aborted")
+	}
+	if _, exists := fake.multiparts["fresh-1"]; !exists {
+		t.Fatal("fresh upload fresh-1 should remain untouched")
+	}
+	if classA != 2 || classB != 0 {
+		t.Fatalf("expected 2 Class A ops (2 list pages, 0 for free AbortMultipart), got A=%d B=%d", classA, classB)
+	}
+
+	// Remote ledger: missing -> zero-value ledger with Month populated (1 Class B op)
+	classA, classB = 0, 0
+	ledger, err := tm.ReadRemoteLedger(context.Background(), "sync-relay", "2026-12")
+	if err != nil {
+		t.Fatalf("ReadRemoteLedger(missing) error: %v", err)
+	}
+	if ledger.Month != "2026-12" || ledger.ClassAOps != 0 || ledger.ClassBOps != 0 {
+		t.Fatalf("unexpected missing ledger: %+v", ledger)
+	}
+	if classA != 0 || classB != 1 {
+		t.Fatalf("missing ReadRemoteLedger ops=(A:%d, B:%d), want (0, 1)", classA, classB)
+	}
+
+	// WriteRemoteLedger -> PutSingle at sync-relay/.usage-2026-12.json (1 Class A op)
+	if err := tm.WriteRemoteLedger(context.Background(), "sync-relay/", RemoteLedger{
+		Month:     "2026-12",
+		ClassAOps: 145,
+		ClassBOps: 890,
+		UpdatedAt: 1766912345,
+	}); err != nil {
+		t.Fatalf("WriteRemoteLedger error: %v", err)
+	}
+	if _, ok := fake.objects["sync-relay/.usage-2026-12.json"]; !ok {
+		t.Fatal("expected ledger stored at sync-relay/.usage-2026-12.json")
+	}
+	if classA != 1 || classB != 1 {
+		t.Fatalf("after WriteRemoteLedger ops=(A:%d, B:%d), want (1, 1)", classA, classB)
+	}
+
+	// ReadRemoteLedger(existing) -> returns stored counts (1 Class B op)
+	gotLedger, err := tm.ReadRemoteLedger(context.Background(), "sync-relay/", "2026-12")
+	if err != nil {
+		t.Fatalf("ReadRemoteLedger(existing) error: %v", err)
+	}
+	if gotLedger.ClassAOps != 145 || gotLedger.ClassBOps != 890 || gotLedger.Month != "2026-12" {
+		t.Fatalf("gotLedger=%+v, want A=145 B=890", gotLedger)
+	}
+	if classA != 1 || classB != 2 {
+		t.Fatalf("after second ReadRemoteLedger ops=(A:%d, B:%d), want (1, 2)", classA, classB)
+	}
+
+	// Verify TransferManager HeadObject (1B), ListObjects (pages*1A), DeleteObject (0),
+	// and DownloadAndCleanup hydration when ListObjectsV2 omits SHA256 user metadata.
+	fake.listObjectsPages = 3
+	hydPayload, hydSHA := deterministicBytes(512, 77)
+	hydKey := "sync-relay/files/hydrated.bin"
+	fake.objects[hydKey] = &fakeStoredObject{
+		data: hydPayload,
+		metadata: map[string]string{
+			"sha256": hydSHA,
+			"size":   "512",
+			"mtime":  "1766999999",
+		},
+	}
+
+	classA, classB = 0, 0
+	listed, pages, err := tm.ListObjects(context.Background(), "sync-relay/files/")
+	if err != nil || pages != 3 || len(listed) != 1 || listed[0].SHA256 != "" {
+		t.Fatalf("ListObjects=(%+v, pages=%d, err=%v)", listed, pages, err)
+	}
+	if classA != 3 || classB != 0 {
+		t.Fatalf("ListObjects ops=(A:%d, B:%d), want (3, 0)", classA, classB)
+	}
+
+	// DownloadAndCleanup with listed[0] (SHA256=="") hydrates via HeadObject (1B) + GetRange (1B) + DeleteObject (0)
+	syncRoot := t.TempDir()
+	dst, err := tm.DownloadAndCleanup(context.Background(), listed[0], syncRoot, nil)
+	if err != nil {
+		t.Fatalf("DownloadAndCleanup(hydrated from HeadObject) failed: %v", err)
+	}
+	gotHyd, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(gotHyd, hydPayload) {
+		t.Fatalf("hydrated file mismatch (err=%v)", err)
+	}
+	if classA != 3 || classB != 2 {
+		t.Fatalf("after hydrated DownloadAndCleanup ops=(A:%d, B:%d), want (3, 2)", classA, classB)
+	}
+
+	_, exists, err := tm.HeadObject(context.Background(), hydKey)
+	if err != nil || exists {
+		t.Fatalf("expected deleted object HeadObject exists=false, got (%v, %v)", exists, err)
+	}
+	if classA != 3 || classB != 3 {
+		t.Fatalf("after HeadObject(404) ops=(A:%d, B:%d), want (3, 3)", classA, classB)
+	}
+}
+
+type inMemoryHTTPClient struct {
+	handler http.Handler
+}
+
+func (c inMemoryHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	c.handler.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func TestS3ClientHTTPProtocolCompliance(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		sawPutStdClass bool
+		sawMPUStdClass bool
+		lastGetRange   string
+		listCalls      int
+	)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		q := r.URL.Query()
+		switch {
+		// ListObjectsV2 (2 pages)
+		case r.Method == http.MethodGet && q.Get("list-type") == "2":
+			listCalls++
+			w.Header().Set("Content-Type", "application/xml")
+			if q.Get("continuation-token") == "" {
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>relay-bucket</Name>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok-2</NextContinuationToken>
+  <Contents>
+    <Key>sync-relay/files/a.bin</Key>
+    <LastModified>2026-12-28T08:00:00.000Z</LastModified>
+    <ETag>"etag-a"</ETag>
+    <Size>128</Size>
+  </Contents>
+</ListBucketResult>`)
+			} else {
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>relay-bucket</Name>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>sync-relay/files/sub/b.bin</Key>
+    <LastModified>2026-12-28T08:01:00.000Z</LastModified>
+    <ETag>"etag-b"</ETag>
+    <Size>256</Size>
+  </Contents>
+</ListBucketResult>`)
+			}
+
+		// ListMultipartUploads
+		case r.Method == http.MethodGet && q.Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Bucket>relay-bucket</Bucket>
+  <IsTruncated>false</IsTruncated>
+  <Upload>
+    <Key>sync-relay/files/stale.bin</Key>
+    <UploadId>stale-u1</UploadId>
+    <Initiated>2026-12-28T01:00:00.000Z</Initiated>
+  </Upload>
+  <Upload>
+    <Key>sync-relay/files/recent.bin</Key>
+    <UploadId>recent-u2</UploadId>
+    <Initiated>2099-12-28T01:00:00.000Z</Initiated>
+  </Upload>
+</ListMultipartUploadsResult>`)
+
+		// CreateMultipartUpload
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			if r.Header.Get("x-amz-storage-class") == "STANDARD" {
+				sawMPUStdClass = true
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Bucket>relay-bucket</Bucket>
+  <Key>sync-relay/files/mpu.bin</Key>
+  <UploadId>u-123</UploadId>
+</InitiateMultipartUploadResult>`)
+
+		// UploadPart
+		case r.Method == http.MethodPut && q.Get("uploadId") != "":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"part-etag-1"`)
+			w.WriteHeader(http.StatusOK)
+
+		// CompleteMultipartUpload
+		case r.Method == http.MethodPost && q.Get("uploadId") != "":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Bucket>relay-bucket</Bucket>
+  <Key>sync-relay/files/mpu.bin</Key>
+  <ETag>"final-etag"</ETag>
+</CompleteMultipartUploadResult>`)
+
+		// AbortMultipartUpload
+		case r.Method == http.MethodDelete && q.Get("uploadId") != "":
+			w.WriteHeader(http.StatusNoContent)
+
+		// PutSingle
+		case r.Method == http.MethodPut:
+			if r.Header.Get("x-amz-storage-class") == "STANDARD" {
+				sawPutStdClass = true
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"single-etag"`)
+			w.WriteHeader(http.StatusOK)
+
+		// HeadObject
+		case r.Method == http.MethodHead:
+			if strings.HasSuffix(r.URL.Path, "/missing.bin") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", "42")
+			w.Header().Set("ETag", `"head-etag"`)
+			w.Header().Set("x-amz-meta-sha256", "abcdef0123456789")
+			w.Header().Set("x-amz-meta-mtime", "1766900000")
+			w.WriteHeader(http.StatusOK)
+
+		// GetRange
+		case r.Method == http.MethodGet:
+			lastGetRange = r.Header.Get("Range")
+			if strings.HasSuffix(r.URL.Path, "missing.json") {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code></Error>`)
+				return
+			}
+			_, _ = w.Write([]byte("chunk-bytes"))
+
+		// DeleteObject
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+
+	client, err := newS3ClientWithEndpoint(config.Config{
+		AccountID:       "acc123",
+		AccessKeyID:     "ak123",
+		SecretAccessKey: "sk123",
+		BucketName:      "relay-bucket",
+		Prefix:          "sync-relay/",
+	}, "https://acc123.r2.cloudflarestorage.com", inMemoryHTTPClient{handler: handler})
+	if err != nil {
+		t.Fatalf("newS3ClientWithEndpoint failed: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := client.PutSingle(ctx, "sync-relay/files/one.bin", bytes.NewReader([]byte("hello")), 5, map[string]string{"sha256": "abc"}); err != nil {
+		t.Fatalf("PutSingle error: %v", err)
+	}
+	if !sawPutStdClass {
+		t.Fatal("PutSingle must send x-amz-storage-class: STANDARD")
+	}
+
+	uid, err := client.CreateMultipart(ctx, "sync-relay/files/mpu.bin", map[string]string{"sha256": "def"})
+	if err != nil || uid != "u-123" {
+		t.Fatalf("CreateMultipart=(%q, %v), want u-123", uid, err)
+	}
+	if !sawMPUStdClass {
+		t.Fatal("CreateMultipart must send x-amz-storage-class: STANDARD")
+	}
+	etag, err := client.UploadPart(ctx, "sync-relay/files/mpu.bin", uid, 1, bytes.NewReader([]byte("part1")), 5)
+	if err != nil || etag == "" {
+		t.Fatalf("UploadPart=(%q, %v)", etag, err)
+	}
+	if err := client.CompleteMultipart(ctx, "sync-relay/files/mpu.bin", uid, []CompletedPart{{PartNumber: 1, ETag: etag}}); err != nil {
+		t.Fatalf("CompleteMultipart error: %v", err)
+	}
+	if err := client.AbortMultipart(ctx, "sync-relay/files/mpu.bin", uid); err != nil {
+		t.Fatalf("AbortMultipart error: %v", err)
+	}
+
+	// HeadObject present vs 404
+	meta, ok, err := client.HeadObject(ctx, "sync-relay/files/present.bin")
+	if err != nil || !ok || meta.Size != 42 || meta.SHA256 != "abcdef0123456789" || meta.OrigMtime != 1766900000 || meta.RelPath != "present.bin" {
+		t.Fatalf("HeadObject(present)=(%+v, %v, %v)", meta, ok, err)
+	}
+	_, ok, err = client.HeadObject(ctx, "sync-relay/files/missing.bin")
+	if err != nil || ok {
+		t.Fatalf("HeadObject(404) must return (meta, false, nil), got ok=%v err=%v", ok, err)
+	}
+
+	// GetRange: 0 length omits Range header; positive length formats bytes=offset-end; 404 wraps ErrObjectNotFound
+	rc, err := client.GetRange(ctx, "sync-relay/files/zero.bin", 0, 0)
+	if err != nil {
+		t.Fatalf("GetRange(0,0) error: %v", err)
+	}
+	_ = rc.Close()
+	if lastGetRange != "" {
+		t.Fatalf("0-byte GetRange must omit Range header, got %q", lastGetRange)
+	}
+
+	rc, err = client.GetRange(ctx, "sync-relay/files/range.bin", 64, 100)
+	if err != nil {
+		t.Fatalf("GetRange(64,100) error: %v", err)
+	}
+	_ = rc.Close()
+	if lastGetRange != "bytes=64-163" {
+		t.Fatalf("GetRange(64,100) header=%q, want bytes=64-163", lastGetRange)
+	}
+
+	_, err = client.GetRange(ctx, "sync-relay/.usage-missing.json", 0, -1)
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("GetRange(404) must wrap ErrObjectNotFound, got %v", err)
+	}
+
+	// ListObjects pagination
+	objs, pages, err := client.ListObjects(ctx, "sync-relay/files/")
+	if err != nil || pages != 2 || len(objs) != 2 || objs[0].RelPath != "a.bin" || objs[1].RelPath != "sub/b.bin" {
+		t.Fatalf("ListObjects=(%+v, pages=%d, err=%v)", objs, pages, err)
+	}
+
+	// ListMultipartOlderThan cutoff filter
+	staleMPUs, mpuPages, err := client.ListMultipartOlderThan(ctx, "sync-relay/", time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || mpuPages != 1 || len(staleMPUs) != 1 || staleMPUs[0].UploadID != "stale-u1" {
+		t.Fatalf("ListMultipartOlderThan=(%+v, pages=%d, err=%v)", staleMPUs, mpuPages, err)
+	}
+
+	if err := client.DeleteObject(ctx, "sync-relay/files/one.bin"); err != nil {
+		t.Fatalf("DeleteObject error: %v", err)
+	}
+}
