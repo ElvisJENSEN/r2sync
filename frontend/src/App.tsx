@@ -62,22 +62,43 @@ export default function App() {
   const [scanning, setScanning] = useState(false);
   const [bannerError, setBannerError] = useState('');
 
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
   const knownStatusRef = useRef<Map<string, LocalFileStatus>>(new Map());
   const roleRef = useRef<Role>(DEFAULT_CONFIG.role);
-  roleRef.current = config.role;
+  const syncDirRef = useRef<string>(DEFAULT_CONFIG.syncDir.trim());
+
+  const applyConfig = useCallback((nextCfg: Config) => {
+    const prevRole = roleRef.current;
+    const prevDir = syncDirRef.current;
+    const nextDir = nextCfg.syncDir.trim();
+
+    roleRef.current = nextCfg.role;
+    syncDirRef.current = nextDir;
+
+    if (prevRole !== nextCfg.role || prevDir !== nextDir) {
+      knownStatusRef.current = new Map();
+      setCheckedPaths(new Set());
+    }
+    setConfig(nextCfg);
+  }, []);
 
   const reconcileFilesAndSelection = useCallback(
     (items: LocalFileItem[], resetAll = false) => {
+      const prevKnown = resetAll
+        ? new Map<string, LocalFileStatus>()
+        : new Map(knownStatusRef.current);
+      const nextKnown = new Map<string, LocalFileStatus>();
+      for (const item of items) {
+        nextKnown.set(item.relPath, item.status);
+      }
+      knownStatusRef.current = nextKnown;
+
       setLocalFiles(items);
       setCheckedPaths((prev) => {
         const next = resetAll ? new Set<string>() : new Set(prev);
-        const prevKnown = resetAll
-          ? new Map<string, LocalFileStatus>()
-          : knownStatusRef.current;
-        const nextKnown = new Map<string, LocalFileStatus>();
 
         for (const item of items) {
-          nextKnown.set(item.relPath, item.status);
           const oldStatus = prevKnown.get(item.relPath);
 
           if (item.status === 'writing' || item.status === 'waiting_remote') {
@@ -98,7 +119,6 @@ export default function App() {
           }
         }
 
-        knownStatusRef.current = nextKnown;
         return next;
       });
     },
@@ -107,13 +127,28 @@ export default function App() {
 
   const loadFilesForRole = useCallback(
     async (targetRole: Role, resetSelection = false) => {
+      const reqId = ++loadSeqRef.current;
       setScanning(true);
       try {
         if (targetRole === 'uploader') {
           const files = await bridge.getLocalFiles();
+          if (
+            !mountedRef.current ||
+            reqId !== loadSeqRef.current ||
+            roleRef.current !== targetRole
+          ) {
+            return;
+          }
           reconcileFilesAndSelection(files, resetSelection);
         } else {
           const view = await bridge.getRemoteAndHistory();
+          if (
+            !mountedRef.current ||
+            reqId !== loadSeqRef.current ||
+            roleRef.current !== targetRole
+          ) {
+            return;
+          }
           setRemotePending(view.pending ?? []);
           setDownloadHistory(view.history ?? []);
           if (view.quota?.checkedAt) {
@@ -121,9 +156,17 @@ export default function App() {
           }
         }
       } catch (err) {
-        setBannerError(err instanceof Error ? err.message : String(err));
+        if (
+          mountedRef.current &&
+          reqId === loadSeqRef.current &&
+          roleRef.current === targetRole
+        ) {
+          setBannerError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setScanning(false);
+        if (mountedRef.current && reqId === loadSeqRef.current) {
+          setScanning(false);
+        }
       }
     },
     [reconcileFilesAndSelection],
@@ -131,7 +174,7 @@ export default function App() {
 
   // Initial bootstrap + Wails runtime event subscriptions
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
 
     async function bootstrap() {
       try {
@@ -139,22 +182,27 @@ export default function App() {
           bridge.getConfig(),
           bridge.getTaskProgress(),
         ]);
-        if (!mounted) return;
-        setConfig(cfg);
+        if (!mountedRef.current) return;
+        applyConfig(cfg);
         setProgress(prog);
 
         await loadFilesForRole(cfg.role, true);
 
-        if (cfg.role === 'uploader' && isConfigReady(cfg)) {
+        if (
+          mountedRef.current &&
+          roleRef.current === 'uploader' &&
+          cfg.role === 'uploader' &&
+          isConfigReady(cfg)
+        ) {
           try {
             const snap = await bridge.refreshQuota();
-            if (mounted) setQuota(snap);
+            if (mountedRef.current) setQuota(snap);
           } catch {
             // Quota notice/error handled silently on initial boot
           }
         }
       } catch (err) {
-        if (mounted) {
+        if (mountedRef.current) {
           setBannerError(err instanceof Error ? err.message : String(err));
         }
       }
@@ -163,29 +211,29 @@ export default function App() {
     void bootstrap();
 
     const offProgress = bridge.onEvent<TaskProgress>('task:progress', (p) => {
-      if (mounted && p) setProgress(p);
+      if (mountedRef.current && p) setProgress(p);
     });
     const offQuota = bridge.onEvent<QuotaSnapshot>('quota:updated', (snap) => {
-      if (mounted && snap) setQuota(snap);
+      if (mountedRef.current && snap) setQuota(snap);
     });
     const offConfig = bridge.onEvent<Config>('config:updated', (cfg) => {
-      if (mounted && cfg) setConfig(cfg);
+      if (mountedRef.current && cfg) applyConfig(cfg);
     });
     const offFiles = bridge.onEvent('files:changed', () => {
-      if (mounted) {
+      if (mountedRef.current) {
         void loadFilesForRole(roleRef.current, false);
       }
     });
     const offRisk = bridge.onEvent<RiskBlockedEvent>(
       'risk:blocked',
       (payload) => {
-        if (!mounted || !payload) return;
+        if (!mountedRef.current || !payload) return;
         setRiskEvent(payload);
         if (payload.snapshot?.checkedAt) {
           setQuota(payload.snapshot);
         }
         if (payload.config) {
-          setConfig(payload.config);
+          applyConfig(payload.config);
         } else {
           setConfig((prev) => ({
             ...prev,
@@ -193,33 +241,36 @@ export default function App() {
             autoDownload: false,
           }));
           void bridge.getConfig().then((latest) => {
-            if (mounted) setConfig(latest);
+            if (mountedRef.current) applyConfig(latest);
           });
         }
       },
     );
 
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       offProgress();
       offQuota();
       offConfig();
       offFiles();
       offRisk();
     };
-  }, [loadFilesForRole]);
+  }, [applyConfig, loadFilesForRole]);
 
   const configured = isConfigReady(config);
 
   async function handleRoleSwitch(nextRole: Role) {
     if (nextRole === config.role || progress.active) return;
     setBannerError('');
+    const seqBeforeSave = loadSeqRef.current;
     try {
       const nextCfg: Config = { ...config, role: nextRole };
       await bridge.saveConfig(nextCfg);
       const saved = await bridge.getConfig();
-      setConfig(saved);
-      await loadFilesForRole(saved.role, true);
+      applyConfig(saved);
+      if (loadSeqRef.current === seqBeforeSave) {
+        await loadFilesForRole(saved.role, true);
+      }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -237,7 +288,7 @@ export default function App() {
         autoDownload,
         pollIntervalSec,
       );
-      setConfig(updated);
+      applyConfig(updated);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -327,15 +378,20 @@ export default function App() {
   }
 
   async function handleSaveSettings(nextCfg: Config) {
-    const dirChanged = nextCfg.syncDir.trim() !== config.syncDir.trim();
+    const dirOrRoleChanged =
+      nextCfg.syncDir.trim() !== config.syncDir.trim() ||
+      nextCfg.role !== config.role;
+    const seqBeforeSave = loadSeqRef.current;
     await bridge.saveConfig(nextCfg);
     const saved = await bridge.getConfig();
-    setConfig(saved);
-    await loadFilesForRole(saved.role, dirChanged);
+    applyConfig(saved);
+    if (loadSeqRef.current === seqBeforeSave) {
+      await loadFilesForRole(saved.role, dirOrRoleChanged);
+    }
     if (isConfigReady(saved)) {
       try {
         const snap = await bridge.refreshQuota();
-        setQuota(snap);
+        if (mountedRef.current) setQuota(snap);
       } catch {
         // Leave quota notice to refresh button / error display
       }

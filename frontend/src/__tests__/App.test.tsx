@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { StrictMode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { bridge, DEFAULT_CONFIG, DEFAULT_PROGRESS, DEFAULT_QUOTA } from '../bridge';
@@ -405,5 +406,162 @@ describe('Compact 500x640 R2 Relay Sync Desktop UI', () => {
     );
     expect(testConnSpy).toHaveBeenCalledTimes(1);
     expect(await within(dialog).findByText(/连接正常/)).toBeInTheDocument();
+  });
+
+  it('auto-checks newly added and newly settled pending files on incremental files:changed under React.StrictMode', async () => {
+    const user = userEvent.setup();
+    let filesSnapshot: LocalFileItem[] = [
+      {
+        relPath: 'already-synced.zip',
+        size: 10_000_000,
+        mtime: 1700000100,
+        status: 'synced',
+        localModified: false,
+        defaultChecked: false,
+      },
+      {
+        relPath: 'settling-video.mp4',
+        size: 100_000_000,
+        mtime: 1700000150,
+        status: 'writing',
+        localModified: false,
+        defaultChecked: false,
+      },
+    ];
+
+    const { emit } = setupBridgeMock({
+      files: filesSnapshot,
+    });
+    vi.spyOn(bridge, 'getLocalFiles').mockImplementation(async () => [
+      ...filesSnapshot,
+    ]);
+
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('settling-video.mp4')).toBeInTheDocument();
+    });
+
+    // Switch to "全部" tab so synced, settled, and brand-new files are all visible
+    await user.click(screen.getByRole('tab', { name: /全部/ }));
+
+    expect(
+      within(screen.getByTestId('file-row-already-synced.zip')).getByRole(
+        'checkbox',
+      ),
+    ).not.toBeChecked();
+    expect(
+      within(screen.getByTestId('file-row-settling-video.mp4')).getByRole(
+        'checkbox',
+      ),
+    ).not.toBeChecked();
+
+    // Incremental scan: settling-video.mp4 finishes writing -> pending, and brand-new.tar appears as pending
+    filesSnapshot = [
+      ...filesSnapshot.filter((f) => f.relPath === 'already-synced.zip'),
+      {
+        relPath: 'settling-video.mp4',
+        size: 150_000_000,
+        mtime: 1700000160,
+        status: 'pending',
+        localModified: false,
+        defaultChecked: true,
+      },
+      {
+        relPath: 'brand-new.tar',
+        size: 80_000_000,
+        mtime: 1700000170,
+        status: 'pending',
+        localModified: false,
+        defaultChecked: true,
+      },
+    ];
+
+    act(() => {
+      emit('files:changed', Date.now());
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('brand-new.tar')).toBeInTheDocument();
+    });
+
+    expect(
+      within(screen.getByTestId('file-row-settling-video.mp4')).getByRole(
+        'checkbox',
+      ),
+    ).toBeChecked();
+    expect(
+      within(screen.getByTestId('file-row-brand-new.tar')).getByRole(
+        'checkbox',
+      ),
+    ).toBeChecked();
+    expect(
+      within(screen.getByTestId('file-row-already-synced.zip')).getByRole(
+        'checkbox',
+      ),
+    ).not.toBeChecked();
+    expect(screen.getByTestId('primary-upload-btn')).toHaveTextContent(
+      /开始上传.*\(2\)/,
+    );
+  });
+
+  it('uses updated role immediately when config:updated and files:changed fire synchronously in the same tick', async () => {
+    const { emit } = setupBridgeMock({
+      config: {
+        role: 'downloader',
+      },
+      files: [
+        {
+          relPath: 'switched-uploader-file.bin',
+          size: 42_000,
+          mtime: 1700000500,
+          status: 'pending',
+          localModified: false,
+          defaultChecked: true,
+        },
+      ],
+    });
+
+    const getRemoteSpy = vi.spyOn(bridge, 'getRemoteAndHistory');
+    const getLocalSpy = vi.spyOn(bridge, 'getLocalFiles');
+
+    render(<App />);
+
+    // Wait for initial downloader bootstrap to complete
+    await waitFor(() => {
+      expect(getRemoteSpy).toHaveBeenCalledTimes(1);
+    });
+    getRemoteSpy.mockClear();
+    getLocalSpy.mockClear();
+
+    const switchedCfg: Config = {
+      ...DEFAULT_CONFIG,
+      role: 'uploader',
+      syncDir: '/Users/demo/SyncBox',
+      accountId: 'cf-acct-01',
+      accessKeyId: 'r2-ak-01',
+      secretAccessKey: 'r2-sk-01',
+      bucketName: 'cross-border-relay',
+      prefix: 'sync-relay/',
+    };
+
+    // Simulate SaveConfig emitting config:updated and files:changed back-to-back in the same tick
+    act(() => {
+      emit('config:updated', switchedCfg);
+      emit('files:changed', Date.now());
+    });
+
+    await waitFor(() => {
+      expect(getLocalSpy).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByText('switched-uploader-file.bin'),
+      ).toBeInTheDocument();
+    });
+
+    expect(getRemoteSpy).not.toHaveBeenCalled();
   });
 });
