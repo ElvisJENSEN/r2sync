@@ -1,0 +1,18 @@
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/*
+!frontend/dist/.gitkeep
+.pnpm-store/
+
+# Wails / Go build outputs
+build/bin/
+*.exe
+*.test
+*.out
+
+# Local workflow & agent scratch
+.superpowers/
+
+# OS metadata
+.DS_Store
+Thumbs.db

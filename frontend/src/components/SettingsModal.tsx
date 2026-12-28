@@ -1,0 +1,379 @@
+import {
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  Loader2,
+  X,
+} from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { Config, QuotaSnapshot } from '../types';
+import { formatDecimalGB, formatOpsWan } from './QuotaMeters';
+
+interface SettingsModalProps {
+  open: boolean;
+  initialConfig: Config;
+  onClose: () => void;
+  onSelectDirectory: () => Promise<string>;
+  onTestConnection: (cfg: Config) => Promise<QuotaSnapshot>;
+  onSave: (cfg: Config) => Promise<void>;
+}
+
+export function SettingsModal({
+  open,
+  initialConfig,
+  onClose,
+  onSelectDirectory,
+  onTestConnection,
+  onSave,
+}: SettingsModalProps) {
+  const [draft, setDraft] = useState<Config>(initialConfig);
+  const [showSecret, setShowSecret] = useState(false);
+  const [showToken, setShowToken] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [testResult, setTestResult] = useState<QuotaSnapshot | null>(null);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    if (open) {
+      setDraft(initialConfig);
+      setTestResult(null);
+      setErrorMsg('');
+    }
+  }, [open, initialConfig]);
+
+  if (!open) return null;
+
+  async function handlePickFolder() {
+    try {
+      const picked = await onSelectDirectory();
+      if (picked) {
+        setDraft((prev) => ({ ...prev, syncDir: picked }));
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleTest() {
+    setTesting(true);
+    setErrorMsg('');
+    setTestResult(null);
+    try {
+      const snap = await onTestConnection(draft);
+      setTestResult(snap);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      await onSave(draft);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="连接与目录设置"
+      className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/45 p-3 backdrop-blur-[1px]"
+    >
+      <form
+        onSubmit={handleSave}
+        className="flex max-h-full w-full max-w-[468px] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl"
+      >
+        {/* Header */}
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-4 py-2.5">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Cloudflare R2 与本地目录设置
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭设置"
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Scrollable body */}
+        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 py-3 text-xs">
+          {/* Role */}
+          <div>
+            <label className="mb-1 block font-medium text-slate-700">
+              当前端角色
+            </label>
+            <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setDraft((p) => ({ ...p, role: 'uploader' }))}
+                className={`rounded-md py-1.5 font-medium transition-colors ${
+                  draft.role === 'uploader'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                上传端（发送至 R2）
+              </button>
+              <button
+                type="button"
+                onClick={() => setDraft((p) => ({ ...p, role: 'downloader' }))}
+                className={`rounded-md py-1.5 font-medium transition-colors ${
+                  draft.role === 'downloader'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                下载端（接收并清理 R2）
+              </button>
+            </div>
+          </div>
+
+          {/* Local SyncDir */}
+          <div>
+            <label
+              htmlFor="cfg-syncdir"
+              className="mb-1 block font-medium text-slate-700"
+            >
+              本地同步目录 <span className="text-rose-500">*</span>
+            </label>
+            <div className="flex gap-1.5">
+              <input
+                id="cfg-syncdir"
+                type="text"
+                value={draft.syncDir}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, syncDir: e.target.value }))
+                }
+                placeholder="/path/to/sync-folder"
+                className="min-w-0 flex-1 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+              <button
+                type="button"
+                onClick={handlePickFolder}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                <span>浏览</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Account ID & Bucket */}
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label
+                htmlFor="cfg-account"
+                className="mb-1 block font-medium text-slate-700"
+              >
+                Account ID <span className="text-rose-500">*</span>
+              </label>
+              <input
+                id="cfg-account"
+                type="text"
+                value={draft.accountId}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, accountId: e.target.value }))
+                }
+                placeholder="Cloudflare 账号 ID"
+                className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="cfg-bucket"
+                className="mb-1 block font-medium text-slate-700"
+              >
+                Bucket Name <span className="text-rose-500">*</span>
+              </label>
+              <input
+                id="cfg-bucket"
+                type="text"
+                value={draft.bucketName}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, bucketName: e.target.value }))
+                }
+                placeholder="例如 relay-bucket"
+                className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+            </div>
+          </div>
+
+          {/* Access Key ID */}
+          <div>
+            <label
+              htmlFor="cfg-ak"
+              className="mb-1 block font-medium text-slate-700"
+            >
+              R2 Access Key ID <span className="text-rose-500">*</span>
+            </label>
+            <input
+              id="cfg-ak"
+              type="text"
+              value={draft.accessKeyId}
+              onChange={(e) =>
+                setDraft((p) => ({ ...p, accessKeyId: e.target.value }))
+              }
+              placeholder="S3 兼容读写 Access Key ID"
+              className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+            />
+          </div>
+
+          {/* Secret Access Key */}
+          <div>
+            <label
+              htmlFor="cfg-sk"
+              className="mb-1 block font-medium text-slate-700"
+            >
+              R2 Secret Access Key <span className="text-rose-500">*</span>
+            </label>
+            <div className="relative">
+              <input
+                id="cfg-sk"
+                type={showSecret ? 'text' : 'password'}
+                value={draft.secretAccessKey}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, secretAccessKey: e.target.value }))
+                }
+                placeholder="S3 兼容读写 Secret Access Key"
+                className="w-full rounded-md border border-slate-300 py-1.5 pr-8 pl-2.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowSecret((v) => !v)}
+                aria-label={showSecret ? '隐藏密钥' : '显示密钥'}
+                className="absolute inset-y-0 right-2 flex items-center text-slate-400 hover:text-slate-600"
+              >
+                {showSecret ? (
+                  <EyeOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Prefix */}
+          <div>
+            <label
+              htmlFor="cfg-prefix"
+              className="mb-1 block font-medium text-slate-700"
+            >
+              中转对象前缀 (Prefix)
+            </label>
+            <input
+              id="cfg-prefix"
+              type="text"
+              value={draft.prefix}
+              onChange={(e) =>
+                setDraft((p) => ({ ...p, prefix: e.target.value }))
+              }
+              placeholder="sync-relay/"
+              className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+            />
+          </div>
+
+          {/* Cloudflare Analytics API Token */}
+          <div>
+            <label
+              htmlFor="cfg-token"
+              className="mb-1 block font-medium text-slate-700"
+            >
+              Cloudflare API Token（推荐 · Account Analytics: Read）
+            </label>
+            <div className="relative">
+              <input
+                id="cfg-token"
+                type={showToken ? 'text' : 'password'}
+                value={draft.cfApiToken}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, cfApiToken: e.target.value }))
+                }
+                placeholder="用于查询账号级当月真实 A/B 类请求数与全桶容量"
+                className="w-full rounded-md border border-slate-300 py-1.5 pr-8 pl-2.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowToken((v) => !v)}
+                aria-label={showToken ? '隐藏 Token' : '显示 Token'}
+                className="absolute inset-y-0 right-2 flex items-center text-slate-400 hover:text-slate-600"
+              >
+                {showToken ? (
+                  <EyeOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Test feedback */}
+          {testResult && (
+            <div className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11px] text-emerald-800 tabular-nums">
+              <div className="flex items-center gap-1 font-semibold">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                <span>连接正常！当前免费额度占用：</span>
+              </div>
+              <div className="mt-1 text-emerald-700">
+                存储 {formatDecimalGB(testResult.usedStorageBytes)} / 9.50 GB · A
+                类 {formatOpsWan(testResult.usedClassAOps)} / 95 万 · B 类{' '}
+                {formatOpsWan(testResult.usedClassBOps)} / 950 万
+              </div>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700">
+              {errorMsg}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex shrink-0 items-center justify-between border-t border-slate-200 bg-slate-50 px-4 py-2.5 text-xs">
+          <button
+            type="button"
+            onClick={handleTest}
+            disabled={testing || saving}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>测试连接并查额度</span>
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md px-2.5 py-1.5 font-medium text-slate-600 hover:bg-slate-200/70"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
+            >
+              {saving ? '保存中...' : '保存设置'}
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}

@@ -1,0 +1,409 @@
+import '@testing-library/jest-dom/vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../App';
+import { bridge, DEFAULT_CONFIG, DEFAULT_PROGRESS, DEFAULT_QUOTA } from '../bridge';
+import type {
+  AppEventName,
+  Config,
+  LocalFileItem,
+  QuotaSnapshot,
+  RiskBlockedEvent,
+  TaskProgress,
+} from '../types';
+
+type ListenerMap = Map<AppEventName, Set<(payload: unknown) => void>>;
+
+function setupBridgeMock(overrides?: {
+  config?: Partial<Config>;
+  quota?: Partial<QuotaSnapshot>;
+  files?: LocalFileItem[];
+  progress?: Partial<TaskProgress>;
+}) {
+  const listeners: ListenerMap = new Map();
+
+  let currentConfig: Config = {
+    ...DEFAULT_CONFIG,
+    role: 'uploader',
+    syncDir: '/Users/demo/SyncBox',
+    accountId: 'cf-acct-01',
+    accessKeyId: 'r2-ak-01',
+    secretAccessKey: 'r2-sk-01',
+    bucketName: 'cross-border-relay',
+    prefix: 'sync-relay/',
+    cfApiToken: 'cf-token',
+    autoUpload: false,
+    autoDownload: false,
+    pollIntervalSec: 60,
+    ...overrides?.config,
+  };
+
+  const currentQuota: QuotaSnapshot = {
+    ...DEFAULT_QUOTA,
+    checkedAt: 1700000000,
+    ...overrides?.quota,
+  };
+
+  const currentFiles: LocalFileItem[] = overrides?.files ?? [];
+
+  const currentProgress: TaskProgress = {
+    ...DEFAULT_PROGRESS,
+    role: currentConfig.role,
+    ...overrides?.progress,
+  };
+
+  vi.spyOn(bridge, 'getConfig').mockImplementation(async () => ({ ...currentConfig }));
+  vi.spyOn(bridge, 'saveConfig').mockImplementation(async (cfg: Config) => {
+    currentConfig = { ...cfg };
+  });
+  vi.spyOn(bridge, 'setAutomation').mockImplementation(
+    async (autoUpload, autoDownload, pollIntervalSec) => {
+      currentConfig = {
+        ...currentConfig,
+        autoUpload,
+        autoDownload,
+        pollIntervalSec,
+      };
+      return { ...currentConfig };
+    },
+  );
+  vi.spyOn(bridge, 'refreshQuota').mockImplementation(async () => ({ ...currentQuota }));
+  vi.spyOn(bridge, 'getLocalFiles').mockImplementation(async () => [...currentFiles]);
+  vi.spyOn(bridge, 'getRemoteAndHistory').mockImplementation(async () => ({
+    pending: [],
+    history: [],
+    quota: { ...currentQuota },
+  }));
+  vi.spyOn(bridge, 'getTaskProgress').mockImplementation(async () => ({
+    ...currentProgress,
+  }));
+  const startUploadSpy = vi
+    .spyOn(bridge, 'startUpload')
+    .mockImplementation(async () => {});
+  const startDownloadSpy = vi
+    .spyOn(bridge, 'startDownload')
+    .mockImplementation(async () => {});
+  const cancelTaskSpy = vi
+    .spyOn(bridge, 'cancelTask')
+    .mockImplementation(async () => {});
+
+  vi.spyOn(bridge, 'onEvent').mockImplementation(
+    <T = unknown>(eventName: AppEventName, handler: (payload: T) => void) => {
+      let set = listeners.get(eventName);
+      if (!set) {
+        set = new Set();
+        listeners.set(eventName, set);
+      }
+      const wrapped = handler as unknown as (payload: unknown) => void;
+      set.add(wrapped);
+      return () => {
+        set?.delete(wrapped);
+      };
+    },
+  );
+
+  function emit<T>(eventName: AppEventName, payload: T) {
+    const set = listeners.get(eventName);
+    if (!set) return;
+    for (const fn of set) {
+      fn(payload);
+    }
+  }
+
+  return {
+    emit,
+    startUploadSpy,
+    startDownloadSpy,
+    cancelTaskSpy,
+    setMockConfig(next: Partial<Config>) {
+      currentConfig = { ...currentConfig, ...next };
+    },
+  };
+}
+
+describe('Compact 500x640 R2 Relay Sync Desktop UI', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders decimal x.xx / 9.50 GB quota meters, warning/danger thresholds (>80% / >=95%), and missing Analytics Token notice', async () => {
+    const { emit } = setupBridgeMock({
+      quota: {
+        // 8.20 decimal GB out of 9.50 decimal GB = 86.3% (> 80% warning)
+        usedStorageBytes: 8_200_000_000,
+        safeStorageBytes: 9_500_000_000,
+        // 920,000 out of 950,000 = 96.8% (>= 95% danger)
+        usedClassAOps: 920_000,
+        safeClassAOps: 950_000,
+        // 120,000 out of 9,500,000 = 1.26% (normal)
+        usedClassBOps: 120_000,
+        safeClassBOps: 9_500_000,
+        analyticsVerified: false,
+        notice:
+          '未配置 Cloudflare Analytics API Token，仅基于当前存储桶与本地/桶内账本保守统计额度',
+      },
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/8\.20\s*\/\s*9\.50\s*GB/)).toBeInTheDocument();
+    });
+
+    const storageBar = screen.getByTestId('quota-bar-storage');
+    const classABar = screen.getByTestId('quota-bar-class-a');
+    const classBBar = screen.getByTestId('quota-bar-class-b');
+
+    // >80% warning (amber/yellow), >=95% danger (red/rose), <80% safe (emerald/green)
+    expect(storageBar.dataset.tone).toBe('warning');
+    expect(classABar.dataset.tone).toBe('danger');
+    expect(classBBar.dataset.tone).toBe('normal');
+
+    // Analytics Token unverified notice is visible
+    expect(
+      screen.getByText(/未配置 Cloudflare Analytics API Token/),
+    ).toBeInTheDocument();
+
+    // Emitting quota:updated above 95% flips storage bar to danger
+    act(() => {
+      emit<QuotaSnapshot>('quota:updated', {
+        ...DEFAULT_QUOTA,
+        usedStorageBytes: 9_400_000_000,
+        safeStorageBytes: 9_500_000_000,
+        analyticsVerified: true,
+        notice: '',
+        checkedAt: 1700000050,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/9\.40\s*\/\s*9\.50\s*GB/)).toBeInTheDocument();
+      expect(screen.getByTestId('quota-bar-storage').dataset.tone).toBe('danger');
+    });
+  });
+
+  it('checks pending files by default, leaves synced files unchecked even with 本地有更新, and enables manual re-sync when checked', async () => {
+    const user = userEvent.setup();
+    const { startUploadSpy } = setupBridgeMock({
+      files: [
+        {
+          relPath: 'new-archive.tar.gz',
+          size: 520_000_000,
+          mtime: 1700000100,
+          status: 'pending',
+          localModified: false,
+          defaultChecked: true,
+        },
+        {
+          relPath: 'docs/already-sent.pdf',
+          size: 12_500_000,
+          mtime: 1700000200,
+          status: 'synced',
+          localModified: true,
+          defaultChecked: false,
+        },
+      ],
+    });
+
+    render(<App />);
+
+    // Default tab or "全部" tab shows files; verify pending file is checked by default
+    await waitFor(() => {
+      expect(screen.getByText('new-archive.tar.gz')).toBeInTheDocument();
+    });
+
+    // Switch to "全部" tab to inspect both pending and synced items side-by-side
+    await user.click(screen.getByRole('tab', { name: /全部/ }));
+
+    const pendingRow = screen.getByTestId('file-row-new-archive.tar.gz');
+    const syncedRow = screen.getByTestId('file-row-docs/already-sent.pdf');
+
+    const pendingCheckbox = within(pendingRow).getByRole('checkbox');
+    const syncedCheckbox = within(syncedRow).getByRole('checkbox');
+
+    expect(pendingCheckbox).toBeChecked();
+    expect(syncedCheckbox).not.toBeChecked();
+    expect(within(syncedRow).getByText('本地有更新')).toBeInTheDocument();
+
+    // Uncheck the pending file -> upload button disables with count 0
+    await user.click(pendingCheckbox);
+    expect(pendingCheckbox).not.toBeChecked();
+
+    const uploadBtn = screen.getByTestId('primary-upload-btn');
+    expect(uploadBtn).toBeDisabled();
+
+    // Manually check the synced file -> enables manual re-sync "开始上传 (1)"
+    await user.click(syncedCheckbox);
+    expect(syncedCheckbox).toBeChecked();
+    expect(uploadBtn).not.toBeDisabled();
+    expect(uploadBtn).toHaveTextContent(/开始上传.*\(1\)/);
+
+    await user.click(uploadBtn);
+    expect(startUploadSpy).toHaveBeenCalledWith(['docs/already-sent.pdf']);
+  });
+
+  it('displays the 4-stage relay stepper, transfer speed in MB/s, and queue remainder on active upload task', async () => {
+    setupBridgeMock({
+      progress: {
+        active: true,
+        role: 'uploader',
+        phase: 'uploading',
+        currentFile: 'footage/clip-4k.mov',
+        bytesDone: 1_500_000_000,
+        bytesTotal: 3_000_000_000,
+        speedBps: 25 * 1024 * 1024, // ~25.0 MB/s (or decimal MB/s)
+        queueCompleted: 1,
+        queueTotal: 4,
+        queueRemaining: 2,
+        message: '正在并发分片上传至 Cloudflare R2...',
+        lastError: '',
+      },
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('footage/clip-4k.mov')).toBeInTheDocument();
+    });
+
+    const card = screen.getByTestId('task-progress-card');
+    expect(within(card).getByText(/校验准备/)).toBeInTheDocument();
+    expect(within(card).getByText(/分片上传中/)).toBeInTheDocument();
+    expect(within(card).getByText(/等待异地接收清理/)).toBeInTheDocument();
+    expect(within(card).getByText(/完成/)).toBeInTheDocument();
+    expect(within(card).getByText(/MB\/s/)).toBeInTheDocument();
+    expect(within(card).getByText(/剩余\s*2/)).toBeInTheDocument();
+  });
+
+  it('pops RiskAlertModal with exact rejection reasons and reflects auto-disabled automation toggle upon risk:blocked', async () => {
+    const { emit, setMockConfig } = setupBridgeMock({
+      config: {
+        role: 'uploader',
+        autoUpload: true,
+      },
+    });
+
+    render(<App />);
+
+    const autoSwitch = await screen.findByRole('switch', {
+      name: /新文件自动上传/,
+    });
+    expect(autoSwitch).toHaveAttribute('aria-checked', 'true');
+
+    setMockConfig({ autoUpload: false });
+
+    const riskPayload: RiskBlockedEvent = {
+      reasons: [
+        '存储容量预估将达 9.85 GB，超出 9.50 GB (95%) 安全红线',
+        '本月 A 类操作请求预估将达 951,200 次，超出 950,000 次安全红线',
+      ],
+      snapshot: {
+        ...DEFAULT_QUOTA,
+        usedStorageBytes: 9_100_000_000,
+        usedClassAOps: 949_900,
+        checkedAt: 1700000900,
+      },
+      estStorageDelta: 750_000_000,
+      estClassADelta: 1_300,
+      estClassBDelta: 72,
+    };
+
+    act(() => {
+      emit('risk:blocked', riskPayload);
+    });
+
+    const modal = await screen.findByRole('alertdialog');
+    expect(
+      within(modal).getByText(
+        '存储容量预估将达 9.85 GB，超出 9.50 GB (95%) 安全红线',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(modal).getByText(
+        '本月 A 类操作请求预估将达 951,200 次，超出 950,000 次安全红线',
+      ),
+    ).toBeInTheDocument();
+
+    // Automation toggle reflects auto-disabled state
+    await waitFor(() => {
+      expect(
+        screen.getByRole('switch', { name: /新文件自动上传/ }),
+      ).toHaveAttribute('aria-checked', 'false');
+    });
+  });
+
+  it('supports downloader role poll controls (30s/60s/5m), pending/history tabs, and SettingsModal connection test', async () => {
+    const user = userEvent.setup();
+    const { startDownloadSpy } = setupBridgeMock({
+      config: {
+        role: 'downloader',
+        autoDownload: true,
+        pollIntervalSec: 60,
+      },
+    });
+
+    vi.spyOn(bridge, 'getRemoteAndHistory').mockResolvedValue({
+      pending: [
+        {
+          key: 'sync-relay/files/backup.zip',
+          relPath: 'backup.zip',
+          size: 256_000_000,
+          sha256: 'abcdef1234567890',
+          origMtime: 1700000100,
+          lastModified: '2026-12-28T10:00:00Z',
+          etag: 'etag-1',
+        },
+      ],
+      history: [
+        {
+          relPath: 'done-report.pdf',
+          size: 4_200_000,
+          sha256: '1234567890abcdef',
+          completedAt: 1700000200,
+        },
+      ],
+      quota: {
+        ...DEFAULT_QUOTA,
+        usedStorageBytes: 256_000_000,
+        checkedAt: 1700000300,
+      },
+    });
+
+    const testConnSpy = vi
+      .spyOn(bridge, 'testConnection')
+      .mockResolvedValue({
+        ...DEFAULT_QUOTA,
+        usedStorageBytes: 256_000_000,
+        checkedAt: 1700000400,
+      });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('backup.zip')).toBeInTheDocument();
+    });
+
+    // Change poll interval from 60s to 5m (300s)
+    const intervalSelect = screen.getByRole('combobox', { name: /轮询间隔/ });
+    await user.selectOptions(intervalSelect, '300');
+    expect(bridge.setAutomation).toHaveBeenCalledWith(false, true, 300);
+
+    // Switch to history tab
+    await user.click(screen.getByRole('tab', { name: /已接收清理记录/ }));
+    expect(screen.getByText('done-report.pdf')).toBeInTheDocument();
+
+    // Trigger manual download check
+    await user.click(screen.getByTestId('primary-download-btn'));
+    expect(startDownloadSpy).toHaveBeenCalledTimes(1);
+
+    // Open SettingsModal and test R2 connection
+    await user.click(screen.getByRole('button', { name: /打开设置/ }));
+    const dialog = screen.getByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: /测试连接并查额度/ }),
+    );
+    expect(testConnSpy).toHaveBeenCalledTimes(1);
+    expect(await within(dialog).findByText(/连接正常/)).toBeInTheDocument();
+  });
+});

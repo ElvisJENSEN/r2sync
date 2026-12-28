@@ -1,0 +1,550 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"syncfiles/internal/config"
+	"syncfiles/internal/r2"
+	"syncfiles/internal/syncer"
+)
+
+type memObject struct {
+	data         []byte
+	virtualBytes int64
+	metadata     map[string]string
+	etag         string
+	lastModified time.Time
+}
+
+func (o *memObject) size() int64 {
+	if o.virtualBytes > 0 {
+		return o.virtualBytes
+	}
+	return int64(len(o.data))
+}
+
+type memS3 struct {
+	mu      sync.Mutex
+	objects map[string]*memObject
+}
+
+func newMemS3() *memS3 {
+	return &memS3{
+		objects: make(map[string]*memObject),
+	}
+}
+
+func (m *memS3) seedVirtual(key string, virtualBytes int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.objects[key] = &memObject{
+		virtualBytes: virtualBytes,
+		metadata:     map[string]string{},
+		etag:         "virtual-etag",
+		lastModified: time.Now().UTC(),
+	}
+}
+
+func (m *memS3) PutSingle(ctx context.Context, key string, body io.Reader, size int64, metadata map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	metaCopy := make(map[string]string, len(metadata))
+	for k, v := range metadata {
+		metaCopy[strings.ToLower(k)] = v
+	}
+	sum := sha256.Sum256(raw)
+	m.mu.Lock()
+	m.objects[key] = &memObject{
+		data:         raw,
+		metadata:     metaCopy,
+		etag:         hex.EncodeToString(sum[:8]),
+		lastModified: time.Now().UTC(),
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memS3) CreateMultipart(ctx context.Context, key string, metadata map[string]string) (string, error) {
+	return "mp-1", nil
+}
+
+func (m *memS3) UploadPart(ctx context.Context, key, uploadID string, partNumber int32, body io.Reader, size int64) (string, error) {
+	_, _ = io.Copy(io.Discard, body)
+	return "etag-part", nil
+}
+
+func (m *memS3) CompleteMultipart(ctx context.Context, key, uploadID string, parts []r2.CompletedPart) error {
+	return nil
+}
+
+func (m *memS3) AbortMultipart(ctx context.Context, key, uploadID string) error {
+	return nil
+}
+
+func (m *memS3) ListMultipartOlderThan(ctx context.Context, prefix string, cutoff time.Time) ([]r2.MultipartUploadInfo, int64, error) {
+	return nil, 1, nil
+}
+
+func (m *memS3) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	m.mu.Lock()
+	obj, ok := m.objects[key]
+	if !ok {
+		m.mu.Unlock()
+		return nil, r2.ErrObjectNotFound
+	}
+	data := append([]byte(nil), obj.data...)
+	m.mu.Unlock()
+
+	if offset > int64(len(data)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	if length <= 0 {
+		return io.NopCloser(bytes.NewReader(data[offset:])), nil
+	}
+	end := offset + length
+	if end > int64(len(data)) {
+		end = int64(len(data))
+	}
+	return io.NopCloser(bytes.NewReader(data[offset:end])), nil
+}
+
+func (m *memS3) HeadObject(ctx context.Context, key string) (r2.ObjectMeta, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[key]
+	if !ok {
+		return r2.ObjectMeta{}, false, nil
+	}
+	var mtime int64
+	if raw := obj.metadata["mtime"]; raw != "" {
+		mtime, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	return r2.ObjectMeta{
+		Key:          key,
+		RelPath:      deriveRel(key),
+		Size:         obj.size(),
+		SHA256:       obj.metadata["sha256"],
+		OrigMtime:    mtime,
+		LastModified: obj.lastModified,
+		ETag:         obj.etag,
+	}, true, nil
+}
+
+func (m *memS3) ListObjects(ctx context.Context, prefix string) ([]r2.ObjectMeta, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []r2.ObjectMeta
+	for k, obj := range m.objects {
+		if prefix != "" && !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		var mtime int64
+		if raw := obj.metadata["mtime"]; raw != "" {
+			mtime, _ = strconv.ParseInt(raw, 10, 64)
+		}
+		out = append(out, r2.ObjectMeta{
+			Key:          k,
+			RelPath:      deriveRel(k),
+			Size:         obj.size(),
+			SHA256:       obj.metadata["sha256"],
+			OrigMtime:    mtime,
+			LastModified: obj.lastModified,
+			ETag:         obj.etag,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Key < out[j].Key
+	})
+	return out, 1, nil
+}
+
+func (m *memS3) DeleteObject(ctx context.Context, key string) error {
+	m.mu.Lock()
+	delete(m.objects, key)
+	m.mu.Unlock()
+	return nil
+}
+
+func deriveRel(key string) string {
+	if idx := strings.Index(key, "/files/"); idx >= 0 {
+		return key[idx+len("/files/"):]
+	}
+	if strings.HasPrefix(key, "files/") {
+		return strings.TrimPrefix(key, "files/")
+	}
+	return key
+}
+
+type capturedEvent struct {
+	name string
+	data any
+}
+
+type eventRecorder struct {
+	mu     sync.Mutex
+	events []capturedEvent
+}
+
+func (r *eventRecorder) record(name string, data any) {
+	r.mu.Lock()
+	r.events = append(r.events, capturedEvent{name: name, data: data})
+	r.mu.Unlock()
+}
+
+func (r *eventRecorder) count(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, ev := range r.events {
+		if ev.name == name {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *eventRecorder) last(name string) (any, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.events) - 1; i >= 0; i-- {
+		if r.events[i].name == name {
+			return r.events[i].data, true
+		}
+	}
+	return nil, false
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestAppHeadlessSaveConfigSetAutomationAndDirectoryHelpers(t *testing.T) {
+	tmp := t.TempDir()
+	uploadDir := filepath.Join(tmp, "upload-dir")
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		t.Fatalf("mkdir uploadDir: %v", err)
+	}
+
+	s3Mock := newMemS3()
+	rec := &eventRecorder{}
+
+	var openedDir string
+	a, err := NewAppWithOptions(Options{
+		ConfigPath: filepath.Join(tmp, "config.json"),
+		StorePath:  filepath.Join(tmp, "state.json"),
+		RawFactory: func(cfg config.Config) (r2.RawS3API, error) {
+			return s3Mock, nil
+		},
+		EngineOptions: syncer.EngineOptions{
+			SettleWindow:            30 * time.Millisecond,
+			WatcherTickInterval:     15 * time.Millisecond,
+			InitialHeadPollInterval: 20 * time.Millisecond,
+		},
+		EventSink: rec.record,
+		DirPicker: func(defaultDir string) (string, error) {
+			return uploadDir, nil
+		},
+		DirOpener: func(dir string) error {
+			openedDir = dir
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAppWithOptions: %v", err)
+	}
+	// Passing a plain context.Background() to Startup must NEVER crash Wails runtime helpers.
+	a.Startup(context.Background())
+	defer a.Shutdown(context.Background())
+
+	picked, err := a.SelectDirectory()
+	if err != nil {
+		t.Fatalf("SelectDirectory: %v", err)
+	}
+	if picked != uploadDir {
+		t.Fatalf("SelectDirectory got %q, want %q", picked, uploadDir)
+	}
+
+	cfg := config.Config{
+		Role:            config.RoleUploader,
+		SyncDir:         uploadDir,
+		AccountID:       "acct-123",
+		AccessKeyID:     "ak-123",
+		SecretAccessKey: "sk-123",
+		BucketName:      "relay-bucket",
+		Prefix:          "team-relay",
+	}
+	if err := a.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	gotCfg := a.GetConfig()
+	if gotCfg.Prefix != "team-relay/" {
+		t.Fatalf("GetConfig().Prefix = %q, want %q", gotCfg.Prefix, "team-relay/")
+	}
+	if rec.count(EventConfigUpdated) == 0 {
+		t.Fatalf("expected %q event after SaveConfig", EventConfigUpdated)
+	}
+
+	updatedCfg, err := a.SetAutomation(true, false, 30)
+	if err != nil {
+		t.Fatalf("SetAutomation: %v", err)
+	}
+	if !updatedCfg.AutoUpload || updatedCfg.PollIntervalSec != 30 {
+		t.Fatalf("unexpected SetAutomation result: %+v", updatedCfg)
+	}
+
+	if err := a.OpenSyncDirectory(); err != nil {
+		t.Fatalf("OpenSyncDirectory: %v", err)
+	}
+	if openedDir != filepath.Clean(uploadDir) {
+		t.Fatalf("OpenSyncDirectory opened %q, want %q", openedDir, filepath.Clean(uploadDir))
+	}
+
+	snap, err := a.TestConnection(gotCfg)
+	if err != nil {
+		t.Fatalf("TestConnection: %v", err)
+	}
+	if snap.SafeStorageBytes != r2.SafeStorageLimitBytes {
+		t.Fatalf("TestConnection SafeStorageBytes = %d, want %d", snap.SafeStorageBytes, r2.SafeStorageLimitBytes)
+	}
+}
+
+func TestAppHeadlessRelayUploadAndDownloadLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	dstDir := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatalf("mkdir dst: %v", err)
+	}
+
+	payload := []byte("hello across borders via cloudflare r2 free tier")
+	if err := os.WriteFile(filepath.Join(srcDir, "report.txt"), payload, 0o644); err != nil {
+		t.Fatalf("write report.txt: %v", err)
+	}
+
+	sharedS3 := newMemS3()
+	upRec := &eventRecorder{}
+	dlRec := &eventRecorder{}
+
+	fastOpts := syncer.EngineOptions{
+		SettleWindow:            25 * time.Millisecond,
+		WatcherTickInterval:     10 * time.Millisecond,
+		InitialHeadPollInterval: 20 * time.Millisecond,
+	}
+
+	uploader, err := NewHeadlessApp(
+		filepath.Join(tmp, "up-config.json"),
+		filepath.Join(tmp, "up-state.json"),
+		func(cfg config.Config) (r2.RawS3API, error) { return sharedS3, nil },
+		nil,
+		fastOpts,
+		upRec.record,
+	)
+	if err != nil {
+		t.Fatalf("NewHeadlessApp uploader: %v", err)
+	}
+	defer uploader.Shutdown(context.Background())
+
+	if err := uploader.SaveConfig(config.Config{
+		Role:            config.RoleUploader,
+		SyncDir:         srcDir,
+		AccountID:       "acct-1",
+		AccessKeyID:     "ak-1",
+		SecretAccessKey: "sk-1",
+		BucketName:      "relay-bucket",
+		Prefix:          "sync-relay/",
+	}); err != nil {
+		t.Fatalf("uploader SaveConfig: %v", err)
+	}
+
+	files, err := uploader.GetLocalFiles()
+	if err != nil {
+		t.Fatalf("GetLocalFiles: %v", err)
+	}
+	if len(files) != 1 || files[0].RelPath != "report.txt" || files[0].Status != syncer.FileStatusPending || !files[0].DefaultChecked {
+		t.Fatalf("unexpected GetLocalFiles before upload: %+v", files)
+	}
+
+	if err := uploader.StartUpload([]string{"report.txt"}); err != nil {
+		t.Fatalf("StartUpload: %v", err)
+	}
+
+	// Wait until uploader reaches waiting_remote phase.
+	waitForCondition(t, 3*time.Second, "uploader waiting_remote phase", func() bool {
+		p := uploader.GetTaskProgress()
+		return p.Phase == syncer.PhaseWaitingRemote
+	})
+
+	downloader, err := NewHeadlessApp(
+		filepath.Join(tmp, "dl-config.json"),
+		filepath.Join(tmp, "dl-state.json"),
+		func(cfg config.Config) (r2.RawS3API, error) { return sharedS3, nil },
+		nil,
+		fastOpts,
+		dlRec.record,
+	)
+	if err != nil {
+		t.Fatalf("NewHeadlessApp downloader: %v", err)
+	}
+	defer downloader.Shutdown(context.Background())
+
+	if err := downloader.SaveConfig(config.Config{
+		Role:            config.RoleDownloader,
+		SyncDir:         dstDir,
+		AccountID:       "acct-1",
+		AccessKeyID:     "ak-1",
+		SecretAccessKey: "sk-1",
+		BucketName:      "relay-bucket",
+		Prefix:          "sync-relay/",
+	}); err != nil {
+		t.Fatalf("downloader SaveConfig: %v", err)
+	}
+
+	viewBefore, err := downloader.GetRemoteAndHistory()
+	if err != nil {
+		t.Fatalf("GetRemoteAndHistory before download: %v", err)
+	}
+	if len(viewBefore.Pending) != 1 || viewBefore.Pending[0].RelPath != "report.txt" {
+		t.Fatalf("expected 1 pending remote file, got %+v", viewBefore.Pending)
+	}
+
+	if err := downloader.StartDownload(); err != nil {
+		t.Fatalf("StartDownload: %v", err)
+	}
+
+	// Wait until downloader finishes and uploader observes 404 -> synced.
+	waitForCondition(t, 3*time.Second, "downloader completion and uploader synced state", func() bool {
+		dlProg := downloader.GetTaskProgress()
+		upProg := uploader.GetTaskProgress()
+		return !dlProg.Active && dlProg.Phase == syncer.PhaseCompleted && !upProg.Active && upProg.Phase == syncer.PhaseCompleted
+	})
+
+	gotBytes, err := os.ReadFile(filepath.Join(dstDir, "report.txt"))
+	if err != nil {
+		t.Fatalf("read downloaded report.txt: %v", err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("downloaded bytes mismatch: got %q, want %q", gotBytes, payload)
+	}
+
+	viewAfter, err := downloader.GetRemoteAndHistory()
+	if err != nil {
+		t.Fatalf("GetRemoteAndHistory after download: %v", err)
+	}
+	if len(viewAfter.Pending) != 0 {
+		t.Fatalf("expected 0 pending remote objects after cleanup, got %d", len(viewAfter.Pending))
+	}
+	if len(viewAfter.History) != 1 || viewAfter.History[0].RelPath != "report.txt" {
+		t.Fatalf("expected 1 download history record, got %+v", viewAfter.History)
+	}
+
+	afterFiles, err := uploader.GetLocalFiles()
+	if err != nil {
+		t.Fatalf("GetLocalFiles after relay completion: %v", err)
+	}
+	if len(afterFiles) != 1 || afterFiles[0].Status != syncer.FileStatusSynced || afterFiles[0].DefaultChecked {
+		t.Fatalf("expected synced & unchecked file after relay completion, got %+v", afterFiles)
+	}
+	if upRec.count(EventTaskProgress) == 0 || upRec.count(EventQuotaUpdated) == 0 {
+		t.Fatalf("expected task:progress and quota:updated events on uploader")
+	}
+}
+
+func TestAppHeadlessRiskBlockEmitsEventAndDisablesAutomation(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "movie.mp4"), []byte("1234567890"), 0o644); err != nil {
+		t.Fatalf("write movie.mp4: %v", err)
+	}
+
+	s3Mock := newMemS3()
+	// Seed 9.50 GB existing bucket usage so adding even 10 B crosses SafeStorageLimitBytes (9,500,000,000 B).
+	s3Mock.seedVirtual("other-data/existing.bin", r2.SafeStorageLimitBytes)
+
+	rec := &eventRecorder{}
+	a, err := NewHeadlessApp(
+		filepath.Join(tmp, "cfg.json"),
+		filepath.Join(tmp, "state.json"),
+		func(cfg config.Config) (r2.RawS3API, error) { return s3Mock, nil },
+		nil,
+		syncer.EngineOptions{
+			SettleWindow:            25 * time.Millisecond,
+			WatcherTickInterval:     10 * time.Millisecond,
+			InitialHeadPollInterval: 20 * time.Millisecond,
+		},
+		rec.record,
+	)
+	if err != nil {
+		t.Fatalf("NewHeadlessApp: %v", err)
+	}
+	defer a.Shutdown(context.Background())
+
+	if err := a.SaveConfig(config.Config{
+		Role:            config.RoleUploader,
+		SyncDir:         srcDir,
+		AccountID:       "acct-1",
+		AccessKeyID:     "ak-1",
+		SecretAccessKey: "sk-1",
+		BucketName:      "relay-bucket",
+		Prefix:          "sync-relay/",
+		AutoUpload:      true,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	if err := a.StartUpload([]string{"movie.mp4"}); err != nil {
+		t.Fatalf("StartUpload: %v", err)
+	}
+
+	waitForCondition(t, 3*time.Second, "risk:blocked event", func() bool {
+		return rec.count(EventRiskBlocked) > 0
+	})
+
+	rawEv, ok := rec.last(EventRiskBlocked)
+	if !ok {
+		t.Fatalf("missing %q event payload", EventRiskBlocked)
+	}
+	riskEv, ok := rawEv.(RiskBlockedEvent)
+	if !ok {
+		t.Fatalf("unexpected risk event type %T", rawEv)
+	}
+	if len(riskEv.Reasons) == 0 {
+		t.Fatalf("expected non-empty rejection reasons in RiskBlockedEvent")
+	}
+
+	// Automation toggle must have been auto-disabled when blocked.
+	if a.GetConfig().AutoUpload {
+		t.Fatalf("expected AutoUpload to be auto-disabled after risk block")
+	}
+}
