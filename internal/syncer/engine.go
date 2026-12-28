@@ -787,12 +787,23 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 		if snap.CheckedAt > 0 {
 			e.emitQuota(snap)
 		}
-		if preErr != nil {
+
+		var preQuotaErr *r2.QuotaExceededError
+		isQuotaErr := errors.As(preErr, &preQuotaErr) && preQuotaErr != nil
+		if preErr != nil && !isQuotaErr {
 			e.handleWorkerError(ctx, taskID, config.RoleUploader, preErr)
 			return
 		}
 
 		if len(snap.RelayPendingObjects) > 0 {
+			// Only block before draining if monthly Class A/B operation limits themselves
+			// cannot even afford HeadObject polling; storage overages caused by in-flight
+			// relay objects will clear once the downloader pulls and deletes them.
+			if isQuotaErr && (snap.UsedClassAOps > r2.SafeClassALimitOps || snap.UsedClassBOps+1 > r2.SafeClassBLimitOps) {
+				e.handleWorkerError(ctx, taskID, config.RoleUploader, preErr)
+				return
+			}
+
 			pending := make([]r2.ObjectMeta, len(snap.RelayPendingObjects))
 			copy(pending, snap.RelayPendingObjects)
 			sortPendingObjects(pending)
@@ -817,10 +828,11 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 			if snap.CheckedAt > 0 {
 				e.emitQuota(snap)
 			}
-			if preErr != nil {
-				e.handleWorkerError(ctx, taskID, config.RoleUploader, preErr)
-				return
-			}
+		}
+
+		if preErr != nil {
+			e.handleWorkerError(ctx, taskID, config.RoleUploader, preErr)
+			return
 		}
 
 		// Re-stat right before hashing in case mtime/size updated prior to upload start.
@@ -1124,7 +1136,7 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 	}
 
 	if len(pendingObjs) == 0 {
-		e.updateTaskProgress(taskID, func(p *TaskProgress) {
+		e.finishTaskWithProgress(taskID, func(p *TaskProgress) {
 			p.Active = false
 			p.Role = config.RoleDownloader
 			p.Phase = PhaseIdle
@@ -1244,7 +1256,7 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 		e.emitQuota(postSnap)
 	}
 
-	e.updateTaskProgress(taskID, func(p *TaskProgress) {
+	e.finishTaskWithProgress(taskID, func(p *TaskProgress) {
 		p.Active = false
 		p.Role = config.RoleDownloader
 		p.Phase = PhaseCompleted
@@ -1355,7 +1367,7 @@ func (e *Engine) handleWorkerError(ctx context.Context, taskID uint64, role conf
 		return
 	}
 	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-		e.updateTaskProgress(taskID, func(p *TaskProgress) {
+		e.finishTaskWithProgress(taskID, func(p *TaskProgress) {
 			p.Active = false
 			p.Role = role
 			p.Phase = PhaseIdle
@@ -1378,6 +1390,10 @@ func (e *Engine) tripCircuitBreaker(taskID uint64, role config.Role, qErr r2.Quo
 	)
 
 	e.mu.Lock()
+	if e.closed || e.activeTaskID != taskID {
+		e.mu.Unlock()
+		return
+	}
 	cb = e.cb
 	cfgPath = e.cfgPath
 	if role == config.RoleUploader || e.cfg.Role == config.RoleUploader {
@@ -1388,6 +1404,9 @@ func (e *Engine) tripCircuitBreaker(taskID uint64, role config.Role, qErr r2.Quo
 	}
 	updatedCfg = e.cfg
 
+	e.uploadRunning = false
+	e.downloadRunning = false
+	e.activeCancel = nil
 	e.uploadQueue = nil
 	e.queuedSet = make(map[string]struct{})
 	e.currentUploadRel = ""
@@ -1398,17 +1417,15 @@ func (e *Engine) tripCircuitBreaker(taskID uint64, role config.Role, qErr r2.Quo
 		e.pollDone = nil
 	}
 
-	if e.activeTaskID == taskID {
-		e.progress.Active = false
-		e.progress.Role = role
-		e.progress.Phase = PhaseError
-		e.progress.SpeedBPS = 0
-		e.progress.QueueRemaining = 0
-		e.progress.Message = qErr.Error()
-		e.progress.LastError = qErr.Error()
-		cp := e.progress
-		progToEmit = &cp
-	}
+	e.progress.Active = false
+	e.progress.Role = role
+	e.progress.Phase = PhaseError
+	e.progress.SpeedBPS = 0
+	e.progress.QueueRemaining = 0
+	e.progress.Message = qErr.Error()
+	e.progress.LastError = qErr.Error()
+	cp := e.progress
+	progToEmit = &cp
 	e.mu.Unlock()
 
 	if oldPollCancel != nil {
@@ -1429,20 +1446,29 @@ func (e *Engine) tripCircuitBreaker(taskID uint64, role config.Role, qErr r2.Quo
 }
 
 func (e *Engine) failTask(taskID uint64, role config.Role, err error) {
+	e.finishTaskWithProgress(taskID, func(p *TaskProgress) {
+		p.Active = false
+		p.Role = role
+		p.Phase = PhaseError
+		p.SpeedBPS = 0
+		p.QueueRemaining = 0
+		p.Message = err.Error()
+		p.LastError = err.Error()
+	})
+}
+
+func (e *Engine) finishTaskWithProgress(taskID uint64, mutate func(*TaskProgress)) {
 	var progToEmit *TaskProgress
 
 	e.mu.Lock()
-	if e.activeTaskID == taskID {
+	if !e.closed && e.activeTaskID == taskID {
+		e.uploadRunning = false
+		e.downloadRunning = false
+		e.activeCancel = nil
 		e.uploadQueue = nil
 		e.queuedSet = make(map[string]struct{})
 		e.currentUploadRel = ""
-		e.progress.Active = false
-		e.progress.Role = role
-		e.progress.Phase = PhaseError
-		e.progress.SpeedBPS = 0
-		e.progress.QueueRemaining = 0
-		e.progress.Message = err.Error()
-		e.progress.LastError = err.Error()
+		mutate(&e.progress)
 		cp := e.progress
 		progToEmit = &cp
 	}
@@ -1457,7 +1483,7 @@ func (e *Engine) popNextUploadOrFinish(taskID uint64, syncDir, lastFile string, 
 	var progToEmit *TaskProgress
 
 	e.mu.Lock()
-	if e.activeTaskID != taskID {
+	if e.closed || e.activeTaskID != taskID {
 		e.mu.Unlock()
 		return "", false
 	}

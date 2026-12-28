@@ -56,6 +56,9 @@ type testFakeS3 struct {
 	createMultipartByKey map[string]int
 	headByKey            map[string]int
 	deleteByKey          map[string]int
+
+	putSingleHook func(ctx context.Context, key string) error
+	getRangeHook  func(ctx context.Context, key string) error
 }
 
 func newTestFakeS3() *testFakeS3 {
@@ -145,6 +148,14 @@ func (f *testFakeS3) relayObjectKeys(prefix string) []string {
 func (f *testFakeS3) PutSingle(ctx context.Context, key string, body io.Reader, size int64, metadata map[string]string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	f.mu.Lock()
+	hook := f.putSingleHook
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, key); err != nil {
+			return err
+		}
 	}
 	raw, err := io.ReadAll(body)
 	if err != nil {
@@ -275,6 +286,14 @@ func (f *testFakeS3) ListMultipartOlderThan(ctx context.Context, prefix string, 
 }
 
 func (f *testFakeS3) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	f.mu.Lock()
+	hook := f.getRangeHook
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, key); err != nil {
+			return nil, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1197,5 +1216,386 @@ func TestWatcherNewSubdirectoryCancelAndUntrackedRemoteWait(t *testing.T) {
 	if uploader.GetConfig().AutoUpload {
 		t.Fatalf("expected GetConfig().AutoUpload == false")
 	}
+}
+
+func TestUntrackedLargeRelayObjectDrainsWithoutFalseStorageCircuitBreaker(t *testing.T) {
+	baseDir := t.TempDir()
+	upDir := filepath.Join(baseDir, "up")
+	if err := os.MkdirAll(upDir, 0o755); err != nil {
+		t.Fatalf("mkdir upDir: %v", err)
+	}
+
+	upStore, err := state.NewStore(filepath.Join(baseDir, "up-state.json"))
+	if err != nil {
+		t.Fatalf("new upStore: %v", err)
+	}
+
+	// Seed a 6.00 GB untracked pending relay object under sync-relay/files/ plus 3.4999995 GB
+	// non-relay storage = 9.4999995 GB currently in bucket. Adding a 1024 B queued file projects
+	// > 9.50 GB UNTIL the 6.00 GB in-flight relay object is pulled and deleted by the downloader.
+	fakeS3 := newTestFakeS3()
+	fakeS3.seedVirtualObject("sync-relay/files/untracked-6gb.bin", 6_000_000_000)
+	fakeS3.seedVirtualObject("other-data/archive.bin", 3_499_999_500)
+
+	queuedPayload := bytes.Repeat([]byte("R"), 1024)
+	if err := os.WriteFile(filepath.Join(upDir, "next-4gb-sim.bin"), queuedPayload, 0o644); err != nil {
+		t.Fatalf("write next-4gb-sim.bin: %v", err)
+	}
+
+	cfgPath := filepath.Join(baseDir, "up-cfg.json")
+	upCfg := makeTestConfig(config.RoleUploader, upDir, true, false)
+	if err := config.Save(cfgPath, upCfg); err != nil {
+		t.Fatalf("save upCfg: %v", err)
+	}
+
+	var (
+		riskMu     sync.Mutex
+		riskCalled bool
+	)
+
+	uploader := NewEngineWithOptions(
+		cfgPath,
+		upCfg,
+		upStore,
+		func(config.Config) (r2.RawS3API, error) { return fakeS3, nil },
+		nil,
+		EngineCallbacks{
+			OnRiskBlocked: func(r2.QuotaExceededError, config.Config) {
+				riskMu.Lock()
+				riskCalled = true
+				riskMu.Unlock()
+			},
+		},
+		fastTestOptions(),
+	)
+	defer func() { _ = uploader.Close() }()
+
+	if err := uploader.EnqueueUploads([]string{"next-4gb-sim.bin"}); err != nil {
+		t.Fatalf("EnqueueUploads: %v", err)
+	}
+
+	// Uploader must enter PhaseWaitingRemote on untracked-6gb.bin rather than tripping the 9.5 GB breaker.
+	waitForCondition(t, 3*time.Second, "uploader waiting on untracked-6gb.bin without tripping circuit breaker", func() bool {
+		prog := uploader.CurrentProgress()
+		return prog.Phase == PhaseWaitingRemote && prog.CurrentFile == "untracked-6gb.bin"
+	})
+
+	riskMu.Lock()
+	calledBeforeDrain := riskCalled
+	riskMu.Unlock()
+	if calledBeforeDrain {
+		t.Fatalf("circuit breaker must NOT fire due to an in-flight relay object awaiting remote deletion")
+	}
+	if !uploader.GetConfig().AutoUpload {
+		t.Fatalf("AutoUpload must remain true while waiting for in-flight relay object deletion")
+	}
+
+	// Simulate downloader finishing download and deleting untracked-6gb.bin (freeing 6.00 GB).
+	if err := fakeS3.DeleteObject(context.Background(), "sync-relay/files/untracked-6gb.bin"); err != nil {
+		t.Fatalf("delete untracked-6gb.bin: %v", err)
+	}
+
+	// Uploader must detect 404, re-run PreFlightUpload (~3.50 GB + 1024 B <= 9.50 GB), and upload next-4gb-sim.bin.
+	waitForCondition(t, 3*time.Second, "next-4gb-sim.bin uploaded after untracked relay object drained", func() bool {
+		return fakeS3.hasObject("sync-relay/files/next-4gb-sim.bin")
+	})
+
+	gotBytes, ok := fakeS3.objectBytes("sync-relay/files/next-4gb-sim.bin")
+	if !ok || !bytes.Equal(gotBytes, queuedPayload) {
+		t.Fatalf("uploaded next-4gb-sim.bin payload mismatch")
+	}
+	riskMu.Lock()
+	calledAfter := riskCalled
+	riskMu.Unlock()
+	if calledAfter || !uploader.GetConfig().AutoUpload {
+		t.Fatalf("expected riskCalled=false and AutoUpload=true, got riskCalled=%v AutoUpload=%v", calledAfter, uploader.GetConfig().AutoUpload)
+	}
+}
+
+func TestTerminalCallbacksImmediateReEnqueueAndFencedCircuitBreaker(t *testing.T) {
+	t.Run("immediate_reenqueue_in_onprogress_on_upload_error_and_breaker", func(t *testing.T) {
+		baseDir := t.TempDir()
+		upDir := filepath.Join(baseDir, "up")
+		if err := os.MkdirAll(upDir, 0o755); err != nil {
+			t.Fatalf("mkdir upDir: %v", err)
+		}
+		for name, content := range map[string]string{
+			"fail-once.bin":     "will-fail-first-put",
+			"recover.bin":       "recovered-from-onprogress",
+			"breaker.bin":       "trips-breaker",
+			"after-breaker.bin": "recovered-from-onriskblocked",
+		} {
+			if err := os.WriteFile(filepath.Join(upDir, name), []byte(content), 0o644); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+
+		upStore, err := state.NewStore(filepath.Join(baseDir, "up-state.json"))
+		if err != nil {
+			t.Fatalf("new upStore: %v", err)
+		}
+
+		fakeS3 := newTestFakeS3()
+		fakeS3.putSingleHook = func(_ context.Context, key string) error {
+			if key == "sync-relay/files/fail-once.bin" {
+				return fmt.Errorf("simulated transient put failure")
+			}
+			return nil
+		}
+
+		var (
+			uploader       *Engine
+			cbMu           sync.Mutex
+			reEnqueueErr   error
+			breakerReErr   error
+			reEnqueuedOnce bool
+		)
+
+		uploader = NewEngineWithOptions(
+			filepath.Join(baseDir, "up-cfg.json"),
+			makeTestConfig(config.RoleUploader, upDir, false, false),
+			upStore,
+			func(config.Config) (r2.RawS3API, error) { return fakeS3, nil },
+			nil,
+			EngineCallbacks{
+				OnProgress: func(p TaskProgress) {
+					if !p.Active && p.Phase == PhaseError && p.CurrentFile == "fail-once.bin" {
+						cbMu.Lock()
+						already := reEnqueuedOnce
+						reEnqueuedOnce = true
+						cbMu.Unlock()
+						if !already {
+							err := uploader.EnqueueUploads([]string{"recover.bin"})
+							cbMu.Lock()
+							reEnqueueErr = err
+							cbMu.Unlock()
+						}
+					}
+				},
+				OnRiskBlocked: func(r2.QuotaExceededError, config.Config) {
+					_ = fakeS3.DeleteObject(context.Background(), "other/9_5gb.bin")
+					err := uploader.EnqueueUploads([]string{"after-breaker.bin"})
+					cbMu.Lock()
+					breakerReErr = err
+					cbMu.Unlock()
+				},
+			},
+			fastTestOptions(),
+		)
+		defer func() { _ = uploader.Close() }()
+
+		if err := uploader.EnqueueUploads([]string{"fail-once.bin"}); err != nil {
+			t.Fatalf("EnqueueUploads(fail-once.bin): %v", err)
+		}
+
+		waitForCondition(t, 3*time.Second, "recover.bin uploaded from inside OnProgress(Active=false)", func() bool {
+			return fakeS3.hasObject("sync-relay/files/recover.bin")
+		})
+		cbMu.Lock()
+		gotReErr := reEnqueueErr
+		cbMu.Unlock()
+		if gotReErr != nil {
+			t.Fatalf("EnqueueUploads inside OnProgress returned error: %v", gotReErr)
+		}
+
+		// Clear recover.bin so uploader finishes and returns to idle, then test immediate EnqueueUploads inside OnRiskBlocked.
+		_ = fakeS3.DeleteObject(context.Background(), "sync-relay/files/recover.bin")
+		waitForCondition(t, 3*time.Second, "recover.bin marked synced and uploader idle", func() bool {
+			return !uploader.CurrentProgress().Active
+		})
+
+		fakeS3.seedVirtualObject("other/9_5gb.bin", 9_499_999_995)
+		if err := uploader.EnqueueUploads([]string{"breaker.bin"}); err != nil {
+			t.Fatalf("EnqueueUploads(breaker.bin): %v", err)
+		}
+
+		waitForCondition(t, 3*time.Second, "after-breaker.bin uploaded from inside OnRiskBlocked", func() bool {
+			return fakeS3.hasObject("sync-relay/files/after-breaker.bin")
+		})
+		cbMu.Lock()
+		gotBreakerReErr := breakerReErr
+		cbMu.Unlock()
+		if gotBreakerReErr != nil {
+			t.Fatalf("EnqueueUploads inside OnRiskBlocked returned error: %v", gotBreakerReErr)
+		}
+	})
+
+	t.Run("immediate_trigger_download_in_onprogress_on_download_completion", func(t *testing.T) {
+		baseDir := t.TempDir()
+		downDir := filepath.Join(baseDir, "down")
+		if err := os.MkdirAll(downDir, 0o755); err != nil {
+			t.Fatalf("mkdir downDir: %v", err)
+		}
+
+		downStore, err := state.NewStore(filepath.Join(baseDir, "down-state.json"))
+		if err != nil {
+			t.Fatalf("new downStore: %v", err)
+		}
+
+		fakeS3 := newTestFakeS3()
+		fakeS3.seedRelayFile("sync-relay/files/first.bin", []byte("first-dl"), time.Now().Unix())
+
+		var (
+			downloader  *Engine
+			cbMu        sync.Mutex
+			chainedOnce bool
+			chainedErr  error
+		)
+
+		downloader = NewEngineWithOptions(
+			filepath.Join(baseDir, "down-cfg.json"),
+			makeTestConfig(config.RoleDownloader, downDir, false, false),
+			downStore,
+			func(config.Config) (r2.RawS3API, error) { return fakeS3, nil },
+			nil,
+			EngineCallbacks{
+				OnProgress: func(p TaskProgress) {
+					if !p.Active && p.Phase == PhaseCompleted && p.CurrentFile == "first.bin" {
+						cbMu.Lock()
+						already := chainedOnce
+						chainedOnce = true
+						cbMu.Unlock()
+						if !already {
+							fakeS3.seedRelayFile("sync-relay/files/second.bin", []byte("second-dl"), time.Now().Unix())
+							err := downloader.TriggerDownloadCheck(context.Background())
+							cbMu.Lock()
+							chainedErr = err
+							cbMu.Unlock()
+						}
+					}
+				},
+			},
+			fastTestOptions(),
+		)
+		defer func() { _ = downloader.Close() }()
+
+		if err := downloader.TriggerDownloadCheck(context.Background()); err != nil {
+			t.Fatalf("initial TriggerDownloadCheck: %v", err)
+		}
+
+		cbMu.Lock()
+		gotChainedErr := chainedErr
+		cbMu.Unlock()
+		if gotChainedErr != nil {
+			t.Fatalf("synchronous TriggerDownloadCheck inside OnProgress(Active=false) failed: %v", gotChainedErr)
+		}
+		gotSecond, err := os.ReadFile(filepath.Join(downDir, "second.bin"))
+		if err != nil || string(gotSecond) != "second-dl" {
+			t.Fatalf("expected second.bin downloaded cleanly, err=%v got=%q", err, gotSecond)
+		}
+	})
+
+	t.Run("superseded_task_circuit_breaker_is_fenced_after_bucket_switch", func(t *testing.T) {
+		baseDir := t.TempDir()
+		upDir := filepath.Join(baseDir, "up")
+		if err := os.MkdirAll(upDir, 0o755); err != nil {
+			t.Fatalf("mkdir upDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(upDir, "stale.bin"), bytes.Repeat([]byte("A"), 256), 0o644); err != nil {
+			t.Fatalf("write stale.bin: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(upDir, "fresh.bin"), []byte("clean-bucket-b-payload"), 0o644); err != nil {
+			t.Fatalf("write fresh.bin: %v", err)
+		}
+
+		upStore, err := state.NewStore(filepath.Join(baseDir, "up-state.json"))
+		if err != nil {
+			t.Fatalf("new upStore: %v", err)
+		}
+
+		bucketAS3 := newTestFakeS3()
+		bucketAS3.seedVirtualObject("archive/huge.bin", 9_499_999_900)
+		enteredLedgerCh := make(chan struct{})
+		releaseBucketACh := make(chan struct{})
+		var enterOnce sync.Once
+		bucketAS3.getRangeHook = func(_ context.Context, key string) error {
+			if strings.Contains(key, ".usage-") {
+				enterOnce.Do(func() { close(enteredLedgerCh) })
+				<-releaseBucketACh
+				return r2.ErrObjectNotFound
+			}
+			return nil
+		}
+
+		bucketBS3 := newTestFakeS3()
+
+		cfgPath := filepath.Join(baseDir, "cfg.json")
+		cfgA := makeTestConfig(config.RoleUploader, upDir, true, false)
+		cfgA.BucketName = "full-bucket-a"
+		if err := config.Save(cfgPath, cfgA); err != nil {
+			t.Fatalf("save cfgA: %v", err)
+		}
+
+		var (
+			riskMu    sync.Mutex
+			riskCount int
+		)
+
+		uploader := NewEngineWithOptions(
+			cfgPath,
+			cfgA,
+			upStore,
+			func(c config.Config) (r2.RawS3API, error) {
+				if c.BucketName == "full-bucket-a" {
+					return bucketAS3, nil
+				}
+				return bucketBS3, nil
+			},
+			nil,
+			EngineCallbacks{
+				OnRiskBlocked: func(r2.QuotaExceededError, config.Config) {
+					riskMu.Lock()
+					riskCount++
+					riskMu.Unlock()
+				},
+			},
+			fastTestOptions(),
+		)
+		defer func() { _ = uploader.Close() }()
+
+		if err := uploader.EnqueueUploads([]string{"stale.bin"}); err != nil {
+			t.Fatalf("EnqueueUploads(stale.bin): %v", err)
+		}
+
+		// Wait until Task 1 is at the final ledger read inside PreFlightUpload on full-bucket-a.
+		<-enteredLedgerCh
+
+		// Switch Engine to clean-bucket-b (superseding Task 1) and enqueue fresh.bin.
+		cfgB := cfgA
+		cfgB.BucketName = "clean-bucket-b"
+		cfgB.AutoUpload = true
+		if err := uploader.UpdateConfig(cfgB); err != nil {
+			t.Fatalf("UpdateConfig(cfgB): %v", err)
+		}
+		if err := uploader.EnqueueUploads([]string{"fresh.bin"}); err != nil {
+			t.Fatalf("EnqueueUploads(fresh.bin): %v", err)
+		}
+
+		// Release Task 1 so it returns *r2.QuotaExceededError into tripCircuitBreaker(taskID=1).
+		close(releaseBucketACh)
+
+		waitForCondition(t, 3*time.Second, "fresh.bin uploaded to clean-bucket-b", func() bool {
+			return bucketBS3.hasObject("sync-relay/files/fresh.bin")
+		})
+		// Give stale goroutine time to exit completely.
+		time.Sleep(50 * time.Millisecond)
+
+		riskMu.Lock()
+		gotRiskCount := riskCount
+		riskMu.Unlock()
+		if gotRiskCount != 0 {
+			t.Fatalf("expected stale superseded task circuit breaker to be fenced (0 OnRiskBlocked calls), got %d", gotRiskCount)
+		}
+		if !uploader.GetConfig().AutoUpload || uploader.GetConfig().BucketName != "clean-bucket-b" {
+			t.Fatalf("expected clean-bucket-b with AutoUpload=true preserved, got %+v", uploader.GetConfig())
+		}
+		persisted, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatalf("load persisted config: %v", err)
+		}
+		if !persisted.AutoUpload || persisted.BucketName != "clean-bucket-b" {
+			t.Fatalf("stale task clobbered persisted config: %+v", persisted)
+		}
+	})
 }
 
