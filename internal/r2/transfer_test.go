@@ -64,9 +64,10 @@ type fakeRawS3 struct {
 	listMultipartPages     int64
 	getRangeCalls          []rangeCall
 
-	uploadPartHook func(key, uploadID string, partNumber int32, attempt int) error
-	getRangeHook   func(key string, offset, length int64, callIndex int) error
-	partAttempts   map[int32]int
+	uploadPartHook     func(key, uploadID string, partNumber int32, attempt int) error
+	getRangeHook       func(key string, offset, length int64, callIndex int) error
+	getRangeStreamHook func(key string, offset, length int64, callIndex int, slice []byte) (io.ReadCloser, error)
+	partAttempts       map[int32]int
 }
 
 func newFakeRawS3() *fakeRawS3 {
@@ -272,6 +273,7 @@ func (f *fakeRawS3) GetRange(ctx context.Context, key string, offset, length int
 	f.getRangeCalls = append(f.getRangeCalls, rangeCall{key: key, offset: offset, length: length})
 	callIdx := len(f.getRangeCalls)
 	hook := f.getRangeHook
+	streamHook := f.getRangeStreamHook
 	obj, exists := f.objects[key]
 	f.mu.Unlock()
 
@@ -291,7 +293,11 @@ func (f *fakeRawS3) GetRange(ctx context.Context, key string, offset, length int
 		if offset != 0 {
 			return nil, fmt.Errorf("full GET expects offset 0, got %d", offset)
 		}
-		return io.NopCloser(bytes.NewReader(append([]byte(nil), obj.data...))), nil
+		slice := append([]byte(nil), obj.data...)
+		if streamHook != nil {
+			return streamHook(key, offset, length, callIdx, slice)
+		}
+		return io.NopCloser(bytes.NewReader(slice)), nil
 	}
 	if offset >= int64(len(obj.data)) {
 		return nil, fmt.Errorf("InvalidRange: offset=%d len=%d", offset, len(obj.data))
@@ -301,6 +307,9 @@ func (f *fakeRawS3) GetRange(ctx context.Context, key string, offset, length int
 		end = int64(len(obj.data))
 	}
 	slice := append([]byte(nil), obj.data[offset:end]...)
+	if streamHook != nil {
+		return streamHook(key, offset, length, callIdx, slice)
+	}
 	return io.NopCloser(bytes.NewReader(slice)), nil
 }
 
@@ -572,6 +581,7 @@ func TestUploadFailureAbortsMultipart(t *testing.T) {
 			classB.Add(b)
 		})
 		tm.retryBackoff = 2 * time.Millisecond
+		tm.retryBackoff = 2 * time.Millisecond
 
 		var finalDone int64
 		err := tm.UploadFile(context.Background(), localPath, "sync-relay/files/transient.bin", shaHex, 1700000000, func(ev ProgressEvent) {
@@ -701,6 +711,7 @@ func TestDownloadResumeAndStalePartInvalidation(t *testing.T) {
 			classA.Add(a)
 			classB.Add(b)
 		})
+		tm.retryBackoff = 2 * time.Millisecond
 
 		obj := ObjectMeta{
 			Key:       key,
@@ -1332,4 +1343,257 @@ func TestS3ClientHTTPProtocolCompliance(t *testing.T) {
 	if err := client.DeleteObject(ctx, "sync-relay/files/one.bin"); err != nil {
 		t.Fatalf("DeleteObject error: %v", err)
 	}
+}
+
+type failingMidStreamReadCloser struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (r *failingMidStreamReadCloser) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, r.err
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	if r.pos >= len(r.data) {
+		return n, r.err
+	}
+	return n, nil
+}
+
+func (r *failingMidStreamReadCloser) Close() error {
+	return nil
+}
+
+func TestDownloadChunkRetryMidStreamRollbackAndHeadHydration(t *testing.T) {
+	const testPartSize = 1024
+
+	t.Run("transient_getrange_and_midstream_read_errors_on_chunk_2_retry_monotonically_and_cleanup", func(t *testing.T) {
+		syncRoot := t.TempDir()
+		fake := newFakeRawS3()
+
+		// 3 chunks at partSize=1024: [0..1024), [1024..2048), [2048..2500)
+		payload, shaHex := deterministicBytes(2500, 77)
+		key := "sync-relay/files/cross-border/archive.tar"
+		const origMtime int64 = 1768000456
+		fake.objects[key] = &fakeStoredObject{
+			data: payload,
+			metadata: map[string]string{
+				"sha256": shaHex,
+				"size":   strconv.Itoa(len(payload)),
+				"mtime":  strconv.FormatInt(origMtime, 10),
+			},
+		}
+
+		var chunk2Attempts atomic.Int32
+		fake.getRangeStreamHook = func(_ string, offset, _ int64, _ int, slice []byte) (io.ReadCloser, error) {
+			if offset == 1024 {
+				attempt := chunk2Attempts.Add(1)
+				switch attempt {
+				case 1:
+					return nil, errors.New("simulated transient cross-border GetRange reset")
+				case 2:
+					// Stream 600 bytes (so partFile writes partial bytes & reports progress 1624), then fail mid-stream!
+					return &failingMidStreamReadCloser{
+						data: slice[:600],
+						err:  io.ErrUnexpectedEOF,
+					}, nil
+				}
+			}
+			return io.NopCloser(bytes.NewReader(slice)), nil
+		}
+
+		var classA, classB atomic.Int64
+		tm := NewTransferManager(fake, testPartSize, func(a, b int64) {
+			classA.Add(a)
+			classB.Add(b)
+		})
+		tm.retryBackoff = 2 * time.Millisecond
+
+		var (
+			downloadEvents int
+			prevDownload   int64 = -1
+			lastDownload   int64 = -1
+		)
+		dstPath, err := tm.DownloadAndCleanup(context.Background(), ObjectMeta{
+			Key:       key,
+			RelPath:   "cross-border/archive.tar",
+			Size:      int64(len(payload)),
+			SHA256:    shaHex,
+			OrigMtime: origMtime,
+		}, syncRoot, func(ev ProgressEvent) {
+			if ev.Stage != "downloading" {
+				return
+			}
+			downloadEvents++
+			if ev.BytesTotal != int64(len(payload)) {
+				t.Errorf("unexpected BytesTotal=%d, want %d", ev.BytesTotal, len(payload))
+			}
+			if ev.BytesDone < prevDownload {
+				t.Errorf("non-monotonic download progress: got %d after %d", ev.BytesDone, prevDownload)
+			}
+			if ev.BytesDone > int64(len(payload)) {
+				t.Errorf("download progress exceeded total size: got %d > %d", ev.BytesDone, len(payload))
+			}
+			prevDownload = ev.BytesDone
+			lastDownload = ev.BytesDone
+		})
+		if err != nil {
+			t.Fatalf("expected chunk 2 transient failures to recover via retry, got: %v", err)
+		}
+
+		if chunk2Attempts.Load() != 3 {
+			t.Fatalf("chunk 2 attempts=%d, want 3 (2 failures + 1 success)", chunk2Attempts.Load())
+		}
+		// Class B ops: chunk 1 (1) + chunk 2 (3 attempts) + chunk 3 (1) = 5; Class A ops = 0.
+		if classA.Load() != 0 || classB.Load() != 5 {
+			t.Fatalf("ops=(A:%d, B:%d), want (A:0, B:5)", classA.Load(), classB.Load())
+		}
+		if downloadEvents < 3 || lastDownload != int64(len(payload)) {
+			t.Fatalf("expected monotonic progress ending at %d, got events=%d last=%d", len(payload), downloadEvents, lastDownload)
+		}
+
+		gotBytes, err := os.ReadFile(dstPath)
+		if err != nil {
+			t.Fatalf("read downloaded file: %v", err)
+		}
+		if !bytes.Equal(gotBytes, payload) {
+			t.Fatalf("downloaded payload mismatch: got %d B, want %d B", len(gotBytes), len(payload))
+		}
+		gotSum := sha256.Sum256(gotBytes)
+		if hex.EncodeToString(gotSum[:]) != shaHex {
+			t.Fatalf("downloaded SHA-256=%s, want %s", hex.EncodeToString(gotSum[:]), shaHex)
+		}
+		if fake.deleteObjectCalls != 1 {
+			t.Fatalf("DeleteObject calls=%d, want 1", fake.deleteObjectCalls)
+		}
+		if _, exists := fake.objects[key]; exists {
+			t.Fatal("expected remote object to be deleted after verified download")
+		}
+	})
+
+	t.Run("zero_byte_retry_and_head_hydration_unconditionally_refreshes_stale_size_and_mtime", func(t *testing.T) {
+		syncRoot := t.TempDir()
+		fake := newFakeRawS3()
+
+		// 1) Test 0-byte transient GetRange + stream read retry
+		emptyBytes, emptySHA := deterministicBytes(0, 0)
+		zeroKey := "sync-relay/files/zero-retry.txt"
+		fake.objects[zeroKey] = &fakeStoredObject{
+			data: emptyBytes,
+			metadata: map[string]string{
+				"sha256": emptySHA,
+				"size":   "0",
+			},
+		}
+
+		var zeroAttempts atomic.Int32
+		fake.getRangeStreamHook = func(k string, _, _ int64, _ int, slice []byte) (io.ReadCloser, error) {
+			if k == zeroKey {
+				switch zeroAttempts.Add(1) {
+				case 1:
+					return nil, errors.New("transient 0B GetRange error")
+				case 2:
+					return &failingMidStreamReadCloser{err: io.ErrUnexpectedEOF}, nil
+				}
+			}
+			return io.NopCloser(bytes.NewReader(slice)), nil
+		}
+
+		var classB atomic.Int64
+		tm := NewTransferManager(fake, testPartSize, func(_, b int64) {
+			classB.Add(b)
+		})
+		tm.retryBackoff = 2 * time.Millisecond
+
+		zeroDst, err := tm.DownloadAndCleanup(context.Background(), ObjectMeta{
+			Key:     zeroKey,
+			RelPath: "zero-retry.txt",
+			Size:    0,
+			SHA256:  emptySHA,
+		}, syncRoot, nil)
+		if err != nil {
+			t.Fatalf("0B retry DownloadAndCleanup failed: %v", err)
+		}
+		if classB.Load() != 3 {
+			t.Fatalf("0B ClassBOps=%d, want 3 (2 failed attempts + 1 success)", classB.Load())
+		}
+		st, err := os.Stat(zeroDst)
+		if err != nil || st.Size() != 0 {
+			t.Fatalf("expected 0B file at %q, stat=(%v, %v)", zeroDst, st, err)
+		}
+
+		// 2) Test HeadObject hydration overwriting stale non-zero Size and OrigMtime when object was replaced
+		freshPayload, freshSHA := deterministicBytes(600, 91)
+		const freshMtime int64 = 1769999000
+		hydratedKey := "sync-relay/files/replaced.bin"
+		fake.objects[hydratedKey] = &fakeStoredObject{
+			data: freshPayload,
+			metadata: map[string]string{
+				"sha256": freshSHA,
+				"size":   strconv.Itoa(len(freshPayload)),
+				"mtime":  strconv.FormatInt(freshMtime, 10),
+			},
+		}
+
+		// Caller passes stale Size (9999) and stale OrigMtime (1700000001) from an earlier ListObjects scan, with empty SHA256.
+		hydratedDst, err := tm.DownloadAndCleanup(context.Background(), ObjectMeta{
+			Key:       hydratedKey,
+			RelPath:   "replaced.bin",
+			Size:      9999,
+			OrigMtime: 1700000001,
+			SHA256:    "",
+		}, syncRoot, nil)
+		if err != nil {
+			t.Fatalf("hydrated DownloadAndCleanup failed: %v", err)
+		}
+		gotHydrated, err := os.ReadFile(hydratedDst)
+		if err != nil || !bytes.Equal(gotHydrated, freshPayload) {
+			t.Fatalf("hydrated payload mismatch (len=%d, err=%v)", len(gotHydrated), err)
+		}
+		hst, err := os.Stat(hydratedDst)
+		if err != nil || hst.ModTime().Unix() != freshMtime {
+			t.Fatalf("expected refreshed mtime %d from HeadObject, got %v (err=%v)", freshMtime, hst, err)
+		}
+	})
+
+	t.Run("context_cancel_aborts_chunk_retry_immediately", func(t *testing.T) {
+		syncRoot := t.TempDir()
+		fake := newFakeRawS3()
+		payload, shaHex := deterministicBytes(2500, 21)
+		key := "sync-relay/files/cancel-dl.bin"
+		fake.objects[key] = &fakeStoredObject{
+			data:     payload,
+			metadata: map[string]string{"sha256": shaHex, "size": "2500"},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var chunk2Calls atomic.Int32
+		fake.getRangeHook = func(_ string, offset, _ int64, _ int) error {
+			if offset == 1024 {
+				chunk2Calls.Add(1)
+				cancel()
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		tm := NewTransferManager(fake, testPartSize, nil)
+		tm.retryBackoff = 500 * time.Millisecond
+
+		_, err := tm.DownloadAndCleanup(ctx, ObjectMeta{
+			Key:     key,
+			RelPath: "cancel-dl.bin",
+			Size:    int64(len(payload)),
+			SHA256:  shaHex,
+		}, syncRoot, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if chunk2Calls.Load() != 1 {
+			t.Fatalf("expected immediate abort on ctx.Err() without retries, chunk2Calls=%d", chunk2Calls.Load())
+		}
+	})
 }

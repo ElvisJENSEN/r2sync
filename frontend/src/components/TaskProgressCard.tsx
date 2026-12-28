@@ -127,7 +127,7 @@ export function TaskProgressCard({
               key={step.id}
               className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-medium leading-none transition-colors ${
                 isStepCurrent
-                  ? 'bg-sky-600 text-white shadow-xs'
+                  ? 'bg-sky-600 text-white shadow-sm'
                   : isStepDone
                     ? 'bg-emerald-100 text-emerald-800'
                     : 'bg-slate-100 text-slate-500'

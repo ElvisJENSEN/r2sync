@@ -27,10 +27,10 @@ const (
 	// SafeClassBLimitOps is the 95% hard pre-flight Class B request ceiling (9,500,000 ops).
 	SafeClassBLimitOps int64 = 9_500_000
 
-	staleMultipartMaxAge       = 2 * time.Hour
-	uploadReservedDownstreamA  = 2
-	uploadReservedHeadPollsB   = 60
-	downloadReservedLedgerPutA = 1
+	staleMultipartMaxAge      = 2 * time.Hour
+	uploadReservedDownstreamA = 4
+	uploadReservedDownstreamB = 5
+	uploadReservedHeadPollsB  = 60
 
 	missingTokenNotice = "未配置 Cloudflare Analytics API Token，仅基于当前存储桶与本地/桶内账本保守统计额度"
 )
@@ -181,15 +181,18 @@ func (g *QuotaGuard) inspectQuota(
 		notice = missingTokenNotice
 	}
 
-	// Fast circuit-breaker: if local ledger alone proves that running R2 S3 inspection calls
-	// would itself breach the 95% Class A or Class B threshold, skip R2 S3 network calls.
+	// Fast circuit-breaker: if known monthly usage (from GraphQL Analytics and/or local ledger)
+	// proves that running R2 S3 inspection calls would itself breach the 95% Class A or Class B
+	// threshold, skip R2 S3 network calls.
 	minInspectA := int64(1)
 	if cleanStaleMultipart {
 		minInspectA = 2
 	}
 	const minInspectB int64 = 1
-	if g.store != nil && (localBefore.ClassAOps+minInspectA > SafeClassALimitOps || localBefore.ClassBOps+minInspectB > SafeClassBLimitOps) {
-		breakerMsg := "本地月度请求账本已触及 95% 安全红线，已跳过 R2 桶扫描以避免额外消耗请求额度"
+	knownA := maxInt64(acct.ClassAOps, localBefore.ClassAOps)
+	knownB := maxInt64(acct.ClassBOps, localBefore.ClassBOps)
+	if knownA+minInspectA > SafeClassALimitOps || knownB+minInspectB > SafeClassBLimitOps {
+		breakerMsg := "月度请求额度已触及 95% 安全红线，已跳过 R2 桶扫描以避免额外消耗请求额度"
 		if notice == "" {
 			notice = breakerMsg
 		} else {
@@ -198,9 +201,9 @@ func (g *QuotaGuard) inspectQuota(
 		return QuotaSnapshot{
 			UsedStorageBytes:    clampNonNegative(acct.ThisBucketGraphQLBytes) + clampNonNegative(acct.OtherBucketsBytes),
 			SafeStorageBytes:    SafeStorageLimitBytes,
-			UsedClassAOps:       maxInt64(acct.ClassAOps, localBefore.ClassAOps),
+			UsedClassAOps:       knownA,
 			SafeClassAOps:       SafeClassALimitOps,
-			UsedClassBOps:       maxInt64(acct.ClassBOps, localBefore.ClassBOps),
+			UsedClassBOps:       knownB,
 			SafeClassBOps:       SafeClassBLimitOps,
 			RelayPendingObjects: make([]ObjectMeta, 0),
 			AnalyticsVerified:   acct.AnalyticsVerified,
@@ -334,7 +337,7 @@ func (g *QuotaGuard) PreFlightUpload(
 	if fileSize > 0 {
 		downloadChunks = ceilDiv(fileSize, g.partSize)
 	}
-	estB := downloadChunks + uploadReservedHeadPollsB
+	estB := downloadChunks + uploadReservedHeadPollsB + uploadReservedDownstreamB
 
 	var reasons []string
 	if snap.UsedStorageBytes+estS > SafeStorageLimitBytes {
@@ -373,16 +376,27 @@ func (g *QuotaGuard) PreFlightDownload(
 	}
 
 	const estS int64 = 0
-	const estA int64 = downloadReservedLedgerPutA
-	var estB int64
+	var (
+		estA     int64
+		estB     int64
+		chunkSum int64
+	)
+	pendingCount := int64(len(snap.RelayPendingObjects))
 	for _, obj := range snap.RelayPendingObjects {
 		chunks := int64(1)
 		if obj.Size > 0 {
 			chunks = ceilDiv(obj.Size, g.partSize)
 		}
-		estB += chunks
+		chunkSum += chunks
 	}
-	if skippedByBreaker && estB == 0 {
+	if pendingCount > 0 {
+		// Per pending object: syncRemoteLedger (1 A + 1 B) + HeadObject (1 B) + chunks (B);
+		// plus trailing InspectQuota (1 A + 1 B). Note: pre-flight inspectQuota ops are
+		// already recorded in snap.UsedClassAOps / snap.UsedClassBOps.
+		estA = pendingCount + 1
+		estB = chunkSum + 2*pendingCount + 1
+	} else if skippedByBreaker {
+		estA = 1
 		estB = 1
 	}
 

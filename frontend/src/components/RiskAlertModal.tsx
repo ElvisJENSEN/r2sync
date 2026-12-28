@@ -123,7 +123,7 @@ export function RiskAlertModal({ risk, onClose }: RiskAlertModalProps) {
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-rose-700"
+            className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-rose-700"
           >
             我知道了
           </button>

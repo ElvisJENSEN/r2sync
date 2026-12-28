@@ -453,10 +453,11 @@ func TestPreFlightUploadBlocksStorageOver9_5GB(t *testing.T) {
 		}
 
 		// Verify exact 9 GB delta formula at boundary:
-		// ceil(9_000_000_000 / 67_108_864) = 135 parts -> uploadA = 2 + 135 = 137 -> estA = 139; estB = 135 + 60 = 195.
+		// ceil(9_000_000_000 / 67_108_864) = 135 parts -> uploadA = 2 + 135 = 137 -> estA = 137 + 4 = 141;
+		// estB = 135 + 60 + 5 = 200.
 		analyticsHigh := &staticAnalytics{
 			result: AccountAnalytics{
-				ClassAOps:         SafeClassALimitOps - 138, // 949,862 + 139 = 950,001 > 950,000
+				ClassAOps:         SafeClassALimitOps - 140, // 949,860 + 141 = 950,001 > 950,000
 				AnalyticsVerified: true,
 			},
 		}
@@ -466,8 +467,8 @@ func TestPreFlightUploadBlocksStorageOver9_5GB(t *testing.T) {
 		if !errors.As(err, &qErr) {
 			t.Fatalf("expected *QuotaExceededError at exact Class A boundary, got %v", err)
 		}
-		if qErr.EstClassADelta != 139 || qErr.EstClassBDelta != 195 || qErr.EstStorageDelta != nineGB {
-			t.Fatalf("9GB deltas=(S:%d, A:%d, B:%d), want (S:%d, A:139, B:195)",
+		if qErr.EstClassADelta != 141 || qErr.EstClassBDelta != 200 || qErr.EstStorageDelta != nineGB {
+			t.Fatalf("9GB deltas=(S:%d, A:%d, B:%d), want (S:%d, A:141, B:200)",
 				qErr.EstStorageDelta, qErr.EstClassADelta, qErr.EstClassBDelta, nineGB)
 		}
 	})
@@ -502,18 +503,18 @@ func TestPreFlightBlocksClassAAndClassBAt95Percent(t *testing.T) {
 		}
 
 		guard := NewQuotaGuard(fake, tm, analytics, store, PartSizeBytes)
-		// 141 parts -> 140 * 64 MiB + 1 B: uploadA = 2 + 141 = 143 -> estA = 143 + 2 = 145 Class A ops!
-		fileSizeFor145A := 140*PartSizeBytes + 1
-		_, err := guard.PreFlightUpload(context.Background(), sampleQuotaConfig("cf-token"), fileSizeFor145A)
+		// 141 parts -> 140 * 64 MiB + 1 B: uploadA = 2 + 141 = 143 -> estA = 143 + 4 = 147 Class A ops!
+		fileSizeFor147A := 140*PartSizeBytes + 1
+		_, err := guard.PreFlightUpload(context.Background(), sampleQuotaConfig("cf-token"), fileSizeFor147A)
 		if err == nil {
-			t.Fatal("expected *QuotaExceededError when local ledger (949,950 + inspection) + 145 > 950,000")
+			t.Fatal("expected *QuotaExceededError when local ledger (949,950 + inspection) + 147 > 950,000")
 		}
 		var qErr *QuotaExceededError
 		if !errors.As(err, &qErr) {
 			t.Fatalf("expected *QuotaExceededError, got %T: %v", err, err)
 		}
-		if qErr.EstClassADelta != 145 {
-			t.Fatalf("EstClassADelta=%d, want 145", qErr.EstClassADelta)
+		if qErr.EstClassADelta != 147 {
+			t.Fatalf("EstClassADelta=%d, want 147", qErr.EstClassADelta)
 		}
 		// 949,950 + 2 inspection Class A ops (ListMultipartOlderThan + ListObjects) = 949,952
 		if qErr.Snapshot.UsedClassAOps != 949_952 {
@@ -616,6 +617,40 @@ func TestPreFlightBlocksClassAAndClassBAt95Percent(t *testing.T) {
 				counting.listObjectsCalls.Load(), counting.getRangeCallsCount.Load())
 		}
 	})
+
+	t.Run("graphql_maxed_out_breaker_skips_r2_s3_calls_even_when_local_store_is_zero_or_nil", func(t *testing.T) {
+		counting := &countingRawS3{fakeRawS3: newFakeRawS3()}
+		freshStore := newTestStore(t) // 0 local Class A / Class B ops (fresh install / second machine)
+		tm := NewTransferManager(counting, PartSizeBytes, nil)
+
+		analyticsMaxA := &staticAnalytics{
+			result: AccountAnalytics{
+				ClassAOps:         SafeClassALimitOps, // 950,000 Class A ops reported by GraphQL
+				ClassBOps:         120,
+				AnalyticsVerified: true,
+			},
+		}
+
+		guardFresh := NewQuotaGuard(counting, tm, analyticsMaxA, freshStore, PartSizeBytes)
+		var qErr *QuotaExceededError
+		if _, err := guardFresh.PreFlightUpload(context.Background(), sampleQuotaConfig("cf-token"), 512); !errors.As(err, &qErr) {
+			t.Fatalf("expected PreFlightUpload *QuotaExceededError when GraphQL reports 950,000 Class A ops, got %v", err)
+		}
+		if _, _, err := guardFresh.PreFlightDownload(context.Background(), sampleQuotaConfig("cf-token")); !errors.As(err, &qErr) {
+			t.Fatalf("expected PreFlightDownload *QuotaExceededError when GraphQL reports 950,000 Class A ops, got %v", err)
+		}
+
+		// Also verify store == nil does not prevent GraphQL fast circuit-breaker from firing.
+		guardNilStore := NewQuotaGuard(counting, tm, analyticsMaxA, nil, PartSizeBytes)
+		if _, err := guardNilStore.PreFlightUpload(context.Background(), sampleQuotaConfig("cf-token"), 512); !errors.As(err, &qErr) {
+			t.Fatalf("expected PreFlightUpload *QuotaExceededError with nil store when GraphQL reports 950,000 Class A ops, got %v", err)
+		}
+
+		if counting.listObjectsCalls.Load() != 0 || counting.listMultipartCalls.Load() != 0 || counting.getRangeCallsCount.Load() != 0 {
+			t.Fatalf("expected 0 R2 S3 calls when GraphQL already at SafeClassALimitOps, got list=%d mpu=%d get=%d",
+				counting.listObjectsCalls.Load(), counting.listMultipartCalls.Load(), counting.getRangeCallsCount.Load())
+		}
+	})
 }
 
 func TestPreFlightDownloadHeadPollAndJSONSerialization(t *testing.T) {
@@ -648,9 +683,23 @@ func TestPreFlightDownloadHeadPollAndJSONSerialization(t *testing.T) {
 			t.Fatalf("UsedStorageBytes=%d, want %d", snap.UsedStorageBytes, 9_600_000_000+2500)
 		}
 
-		// Now push Class B to SafeClassBLimitOps - 4 so 1 ReadRemoteLedger + 4 download chunks = SafeClassBLimitOps + 1 -> blocked!
+		// For N=2 pending objects (0 B -> 1 chunk, 2500 B -> 3 chunks -> chunkSum=4):
+		// Remaining downstream ops: estA = N + 1 = 3, estB = chunkSum + 2*N + 1 = 4 + 4 + 1 = 9.
+		// Pre-flight inspectQuota itself executes 1 ListObjects (1 A) and 1 ReadRemoteLedger (1 B).
+
+		// 1) Class B boundary: SafeClassBLimitOps - 10 + 1 (ReadRemoteLedger) + 9 (estB) == 9,500,000 -> passes!
+		storeExactB := newTestStore(t)
+		if _, err := storeExactB.AddOps(utcMonth, 10, SafeClassBLimitOps-10); err != nil {
+			t.Fatalf("AddOps: %v", err)
+		}
+		guardExactB := NewQuotaGuard(fake, tm, analytics, storeExactB, testPartSize)
+		if _, _, err := guardExactB.PreFlightDownload(context.Background(), sampleQuotaConfig("cf-token")); err != nil {
+			t.Fatalf("expected PreFlightDownload at exact 9,500,000 Class B ceiling to pass, got %v", err)
+		}
+
+		// Push Class B to SafeClassBLimitOps - 9 -> + 1 ReadRemoteLedger + 9 estB = 9,500,001 -> blocked!
 		storeHighB := newTestStore(t)
-		if _, err := storeHighB.AddOps(utcMonth, 10, SafeClassBLimitOps-4); err != nil {
+		if _, err := storeHighB.AddOps(utcMonth, 10, SafeClassBLimitOps-9); err != nil {
 			t.Fatalf("AddOps: %v", err)
 		}
 		guardHighB := NewQuotaGuard(fake, tm, analytics, storeHighB, testPartSize)
@@ -659,9 +708,34 @@ func TestPreFlightDownloadHeadPollAndJSONSerialization(t *testing.T) {
 		if !errors.As(err, &qErr) {
 			t.Fatalf("expected *QuotaExceededError on download Class B overflow, got %v", err)
 		}
-		if qErr.EstClassADelta != 1 || qErr.EstClassBDelta != 4 || qErr.EstStorageDelta != 0 {
-			t.Fatalf("download deltas=(S:%d, A:%d, B:%d), want (S:0, A:1, B:4)",
+		if qErr.EstClassADelta != 3 || qErr.EstClassBDelta != 9 || qErr.EstStorageDelta != 0 {
+			t.Fatalf("download deltas=(S:%d, A:%d, B:%d), want (S:0, A:3, B:9)",
 				qErr.EstStorageDelta, qErr.EstClassADelta, qErr.EstClassBDelta)
+		}
+
+		// 2) Class A boundary: SafeClassALimitOps - 4 + 1 (ListObjects) + 3 (estA) == 950,000 -> passes!
+		storeExactA := newTestStore(t)
+		if _, err := storeExactA.AddOps(utcMonth, SafeClassALimitOps-4, 10); err != nil {
+			t.Fatalf("AddOps: %v", err)
+		}
+		guardExactA := NewQuotaGuard(fake, tm, analytics, storeExactA, testPartSize)
+		if _, _, err := guardExactA.PreFlightDownload(context.Background(), sampleQuotaConfig("cf-token")); err != nil {
+			t.Fatalf("expected PreFlightDownload at exact 950,000 Class A ceiling to pass, got %v", err)
+		}
+
+		// Push Class A to SafeClassALimitOps - 3 -> + 1 ListObjects + 3 estA = 950,001 -> blocked!
+		storeHighA := newTestStore(t)
+		if _, err := storeHighA.AddOps(utcMonth, SafeClassALimitOps-3, 10); err != nil {
+			t.Fatalf("AddOps: %v", err)
+		}
+		guardHighA := NewQuotaGuard(fake, tm, analytics, storeHighA, testPartSize)
+		_, _, err = guardHighA.PreFlightDownload(context.Background(), sampleQuotaConfig("cf-token"))
+		var qErrA *QuotaExceededError
+		if !errors.As(err, &qErrA) {
+			t.Fatalf("expected *QuotaExceededError on multi-object download Class A overflow, got %v", err)
+		}
+		if qErrA.EstClassADelta != 3 || qErrA.EstClassBDelta != 9 {
+			t.Fatalf("download Class A block deltas=(A:%d, B:%d), want (A:3, B:9)", qErrA.EstClassADelta, qErrA.EstClassBDelta)
 		}
 	})
 

@@ -1178,12 +1178,8 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 				continue
 			}
 			obj.SHA256 = headMeta.SHA256
-			if obj.OrigMtime == 0 {
-				obj.OrigMtime = headMeta.OrigMtime
-			}
-			if obj.Size == 0 && headMeta.Size > 0 {
-				obj.Size = headMeta.Size
-			}
+			obj.Size = headMeta.Size
+			obj.OrigMtime = headMeta.OrigMtime
 		}
 
 		dlSpeed := newSpeedTracker()

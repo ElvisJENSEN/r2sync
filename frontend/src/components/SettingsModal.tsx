@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -123,7 +124,7 @@ export function SettingsModal({
                 onClick={() => setDraft((p) => ({ ...p, role: 'uploader' }))}
                 className={`rounded-md py-1.5 font-medium transition-colors ${
                   draft.role === 'uploader'
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -134,7 +135,7 @@ export function SettingsModal({
                 onClick={() => setDraft((p) => ({ ...p, role: 'downloader' }))}
                 className={`rounded-md py-1.5 font-medium transition-colors ${
                   draft.role === 'downloader'
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -334,6 +335,12 @@ export function SettingsModal({
                 类 {formatOpsWan(testResult.usedClassAOps)} / 95 万 · B 类{' '}
                 {formatOpsWan(testResult.usedClassBOps)} / 950 万
               </div>
+              {testResult.notice && testResult.notice.trim() !== '' && (
+                <div className="mt-1.5 flex items-start gap-1.5 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] leading-snug text-amber-800">
+                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600" />
+                  <span>{testResult.notice}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -367,7 +374,7 @@ export function SettingsModal({
             <button
               type="submit"
               disabled={saving}
-              className="rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
+              className="rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
             >
               {saving ? '保存中...' : '保存设置'}
             </button>

@@ -423,7 +423,7 @@ export default function App() {
               onClick={() => void handleRoleSwitch('uploader')}
               className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-all ${
                 config.role === 'uploader'
-                  ? 'bg-white text-sky-700 shadow-xs'
+                  ? 'bg-white text-sky-700 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 disabled:opacity-50'
               }`}
             >
@@ -436,7 +436,7 @@ export default function App() {
               onClick={() => void handleRoleSwitch('downloader')}
               className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-all ${
                 config.role === 'downloader'
-                  ? 'bg-white text-sky-700 shadow-xs'
+                  ? 'bg-white text-sky-700 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 disabled:opacity-50'
               }`}
             >
@@ -482,7 +482,7 @@ export default function App() {
                   }`}
                 >
                   <span
-                    className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                    className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-sm transition-transform ${
                       config.autoUpload ? 'translate-x-3' : 'translate-x-0'
                     }`}
                   />
@@ -515,7 +515,7 @@ export default function App() {
                   }`}
                 >
                   <span
-                    className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                    className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-sm transition-transform ${
                       config.autoDownload ? 'translate-x-3' : 'translate-x-0'
                     }`}
                   />
@@ -624,7 +624,7 @@ export default function App() {
               data-testid="primary-upload-btn"
               disabled={selectedUploadPaths.length === 0 || progress.active}
               onClick={() => void handleStartUpload()}
-              className="inline-flex items-center justify-center rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 tabular-nums"
+              className="inline-flex items-center justify-center rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 tabular-nums"
             >
               开始上传 ({selectedUploadPaths.length})
             </button>
@@ -634,7 +634,7 @@ export default function App() {
               data-testid="primary-download-btn"
               disabled={progress.active}
               onClick={() => void handleStartDownload()}
-              className="inline-flex items-center justify-center rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+              className="inline-flex items-center justify-center rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
             >
               立即检查并拉取
             </button>

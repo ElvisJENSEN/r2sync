@@ -371,11 +371,15 @@ describe('Compact 500x640 R2 Relay Sync Desktop UI', () => {
       },
     });
 
+    const testConnNotice =
+      '未配置 Cloudflare Analytics API Token，仅基于当前存储桶与本地/桶内账本保守统计额度';
     const testConnSpy = vi
       .spyOn(bridge, 'testConnection')
       .mockResolvedValue({
         ...DEFAULT_QUOTA,
         usedStorageBytes: 256_000_000,
+        analyticsVerified: false,
+        notice: testConnNotice,
         checkedAt: 1700000400,
       });
 
@@ -406,6 +410,7 @@ describe('Compact 500x640 R2 Relay Sync Desktop UI', () => {
     );
     expect(testConnSpy).toHaveBeenCalledTimes(1);
     expect(await within(dialog).findByText(/连接正常/)).toBeInTheDocument();
+    expect(within(dialog).getByText(testConnNotice)).toBeInTheDocument();
   });
 
   it('auto-checks newly added and newly settled pending files on incremental files:changed under React.StrictMode', async () => {

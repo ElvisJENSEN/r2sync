@@ -325,12 +325,18 @@ func TestAppHeadlessSaveConfigSetAutomationAndDirectoryHelpers(t *testing.T) {
 		t.Fatalf("OpenSyncDirectory opened %q, want %q", openedDir, filepath.Clean(uploadDir))
 	}
 
-	snap, err := a.TestConnection(gotCfg)
+	quotaEventsBeforeTest := rec.count(EventQuotaUpdated)
+	draftCfg := gotCfg
+	draftCfg.BucketName = "unsaved-draft-bucket"
+	snap, err := a.TestConnection(draftCfg)
 	if err != nil {
 		t.Fatalf("TestConnection: %v", err)
 	}
 	if snap.SafeStorageBytes != r2.SafeStorageLimitBytes {
 		t.Fatalf("TestConnection SafeStorageBytes = %d, want %d", snap.SafeStorageBytes, r2.SafeStorageLimitBytes)
+	}
+	if got := rec.count(EventQuotaUpdated); got != quotaEventsBeforeTest {
+		t.Fatalf("TestConnection must not emit %q for unsaved draft config: count=%d, want %d", EventQuotaUpdated, got, quotaEventsBeforeTest)
 	}
 }
 

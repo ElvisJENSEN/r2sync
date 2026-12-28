@@ -105,7 +105,7 @@ export function FileQueueList({
     );
 
     return (
-      <section className="mx-3.5 my-2.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs">
+      <section className="mx-3.5 my-2.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
         {/* Filter tabs header */}
         <div className="flex shrink-0 items-center justify-between border-b border-slate-100 bg-slate-50/70 px-2.5 py-1.5">
           <div role="tablist" aria-label="文件筛选" className="flex items-center gap-1">
@@ -126,7 +126,7 @@ export function FileQueueList({
                   onClick={() => setUploaderTab(tab.id)}
                   className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
                     selected
-                      ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -216,7 +216,7 @@ export function FileQueueList({
                         {item.relPath}
                       </span>
                       {item.localModified && (
-                        <span className="shrink-0 rounded border border-amber-200 bg-amber-50 px-1 py-0.2 text-[10px] font-medium text-amber-700">
+                        <span className="shrink-0 rounded border border-amber-200 bg-amber-50 px-1 py-0.5 text-[10px] font-medium text-amber-700">
                           本地有更新
                         </span>
                       )}
@@ -241,7 +241,7 @@ export function FileQueueList({
 
   // Downloader view
   return (
-    <section className="mx-3.5 my-2.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs">
+    <section className="mx-3.5 my-2.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
       <div className="flex shrink-0 items-center justify-between border-b border-slate-100 bg-slate-50/70 px-2.5 py-1.5">
         <div role="tablist" aria-label="接收列表筛选" className="flex items-center gap-1">
           <button
@@ -251,7 +251,7 @@ export function FileQueueList({
             onClick={() => setDownloaderTab('pending')}
             className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
               downloaderTab === 'pending'
-                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
@@ -268,7 +268,7 @@ export function FileQueueList({
             onClick={() => setDownloaderTab('history')}
             className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors ${
               downloaderTab === 'history'
-                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >

@@ -284,15 +284,8 @@ func (m *TransferManager) uploadPartWithRetry(
 			return "", err
 		}
 		if attempt > 0 {
-			backoff := m.retryBackoff * time.Duration(1<<(attempt-1))
-			if backoff > 0 {
-				timer := time.NewTimer(backoff)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return "", ctx.Err()
-				case <-timer.C:
-				}
+			if err := m.waitRetryBackoff(ctx, attempt); err != nil {
+				return "", err
 			}
 		}
 
@@ -353,12 +346,12 @@ func (m *TransferManager) DownloadAndCleanup(
 			return "", fmt.Errorf("remote object %q: %w", cleanKey, ErrObjectNotFound)
 		}
 		obj.SHA256 = headMeta.SHA256
-		if obj.OrigMtime == 0 {
-			obj.OrigMtime = headMeta.OrigMtime
-		}
-		if obj.Size == 0 && headMeta.Size > 0 {
-			obj.Size = headMeta.Size
-		}
+		obj.Size = headMeta.Size
+		obj.OrigMtime = headMeta.OrigMtime
+	}
+
+	if obj.Size < 0 {
+		return "", fmt.Errorf("invalid negative object size %d", obj.Size)
 	}
 
 	expectedSHA := strings.ToLower(strings.TrimSpace(obj.SHA256))
@@ -387,12 +380,7 @@ func (m *TransferManager) DownloadAndCleanup(
 		_ = os.Remove(metaPath)
 		emit("downloading", 0, 0)
 
-		m.recordOps(0, 1)
-		rc, err := m.raw.GetRange(ctx, cleanKey, 0, 0)
-		if err != nil {
-			return "", fmt.Errorf("download empty object %q: %w", cleanKey, err)
-		}
-		if err := writeEmptyOrFullPart(ctx, partPath, rc); err != nil {
+		if err := m.downloadZeroByteToPart(ctx, cleanKey, partPath); err != nil {
 			return "", err
 		}
 	} else {
@@ -438,6 +426,57 @@ func (m *TransferManager) DownloadAndCleanup(
 	}
 
 	return dstPath, nil
+}
+
+func (m *TransferManager) waitRetryBackoff(ctx context.Context, attempt int) error {
+	if attempt <= 0 {
+		return ctx.Err()
+	}
+	backoff := m.retryBackoff * time.Duration(1<<(attempt-1))
+	if backoff <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(backoff)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (m *TransferManager) downloadZeroByteToPart(ctx context.Context, key, partPath string) error {
+	var lastErr error
+	for attempt := 0; attempt <= MaxPartRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if attempt > 0 {
+			if err := m.waitRetryBackoff(ctx, attempt); err != nil {
+				return err
+			}
+		}
+
+		m.recordOps(0, 1)
+		rc, err := m.raw.GetRange(ctx, key, 0, 0)
+		if err != nil {
+			lastErr = fmt.Errorf("download empty object %q: %w", key, err)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			continue
+		}
+		if err := writeEmptyOrFullPart(ctx, partPath, rc); err != nil {
+			lastErr = err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("download empty object %q failed after %d attempts: %w", key, MaxPartRetries+1, lastErr)
 }
 
 func writeEmptyOrFullPart(ctx context.Context, partPath string, rc io.ReadCloser) error {
@@ -548,6 +587,8 @@ func (m *TransferManager) downloadRangesToPart(
 		}
 	}
 
+	bytesDone := resumeOffset
+	maxEmitted := resumeOffset
 	emit("downloading", resumeOffset, totalSize)
 
 	buf := make([]byte, downloadStreamBufBytes)
@@ -561,55 +602,107 @@ func (m *TransferManager) downloadRangesToPart(
 			chunkLen = rem
 		}
 
-		m.recordOps(0, 1)
-		rc, err := m.raw.GetRange(ctx, key, offset, chunkLen)
-		if err != nil {
-			_ = partFile.Sync()
-			return fmt.Errorf("get range [%d, %d) of %q: %w", offset, offset+chunkLen, key, err)
-		}
-
-		var written int64
-		var copyErr error
-		for {
+		var (
+			chunkDone bool
+			lastErr   error
+		)
+		for attempt := 0; attempt <= MaxPartRetries; attempt++ {
 			if err := ctx.Err(); err != nil {
-				copyErr = err
-				break
+				_ = partFile.Sync()
+				return err
 			}
-			n, rerr := rc.Read(buf)
-			if n > 0 {
-				nw, werr := partFile.Write(buf[:n])
-				if nw > 0 {
-					written += int64(nw)
-					emit("downloading", offset+written, totalSize)
+			if attempt > 0 {
+				// Roll back partial bytes on disk and in chunk progress before retrying.
+				bytesDone = offset
+				if err := partFile.Truncate(offset); err != nil {
+					return fmt.Errorf("truncate part file %q to %d before retry: %w", partPath, offset, err)
 				}
-				if werr != nil {
-					copyErr = fmt.Errorf("write part file %q: %w", partPath, werr)
-					break
+				if _, err := partFile.Seek(offset, io.SeekStart); err != nil {
+					return fmt.Errorf("seek part file %q to %d before retry: %w", partPath, offset, err)
 				}
-				if nw != n {
-					copyErr = io.ErrShortWrite
-					break
+				if err := m.waitRetryBackoff(ctx, attempt); err != nil {
+					_ = partFile.Sync()
+					return err
 				}
 			}
-			if rerr != nil {
-				if errors.Is(rerr, io.EOF) {
-					break
-				}
-				copyErr = fmt.Errorf("read range stream of %q: %w", key, rerr)
-				break
-			}
-		}
-		_ = rc.Close()
 
-		if copyErr != nil {
-			_ = partFile.Sync()
-			return copyErr
+			m.recordOps(0, 1)
+			rc, err := m.raw.GetRange(ctx, key, offset, chunkLen)
+			if err != nil {
+				lastErr = fmt.Errorf("get range [%d, %d) of %q: %w", offset, offset+chunkLen, key, err)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					_ = partFile.Sync()
+					return ctxErr
+				}
+				continue
+			}
+
+			var written int64
+			var copyErr error
+			for {
+				if err := ctx.Err(); err != nil {
+					copyErr = err
+					break
+				}
+				n, rerr := rc.Read(buf)
+				if n > 0 {
+					nw, werr := partFile.Write(buf[:n])
+					if nw > 0 {
+						written += int64(nw)
+						bytesDone = offset + written
+						if bytesDone > maxEmitted {
+							maxEmitted = bytesDone
+							emit("downloading", maxEmitted, totalSize)
+						}
+					}
+					if werr != nil {
+						copyErr = fmt.Errorf("write part file %q: %w", partPath, werr)
+						break
+					}
+					if nw != n {
+						copyErr = io.ErrShortWrite
+						break
+					}
+				}
+				if rerr != nil {
+					if errors.Is(rerr, io.EOF) {
+						break
+					}
+					copyErr = fmt.Errorf("read range stream of %q: %w", key, rerr)
+					break
+				}
+			}
+			_ = rc.Close()
+
+			if copyErr != nil {
+				lastErr = copyErr
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					_ = partFile.Sync()
+					return ctxErr
+				}
+				continue
+			}
+			if written != chunkLen {
+				lastErr = fmt.Errorf("unexpected range length for %q at %d: got %d, want %d", key, offset, written, chunkLen)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					_ = partFile.Sync()
+					return ctxErr
+				}
+				continue
+			}
+
+			chunkDone = true
+			break
 		}
-		if written != chunkLen {
+
+		if !chunkDone {
+			bytesDone = offset
+			_ = partFile.Truncate(offset)
+			_, _ = partFile.Seek(offset, io.SeekStart)
 			_ = partFile.Sync()
-			return fmt.Errorf("unexpected range length for %q at %d: got %d, want %d", key, offset, written, chunkLen)
+			return fmt.Errorf("download range [%d, %d) of %q failed after %d attempts: %w", offset, offset+chunkLen, key, MaxPartRetries+1, lastErr)
 		}
-		offset += written
+		offset += chunkLen
 	}
 
 	if err := partFile.Sync(); err != nil {

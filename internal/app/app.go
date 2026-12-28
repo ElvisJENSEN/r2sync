@@ -354,7 +354,6 @@ func (a *App) TestConnection(cfg config.Config) (r2.QuotaSnapshot, error) {
 	if err != nil {
 		return r2.QuotaSnapshot{}, err
 	}
-	a.emit(EventQuotaUpdated, snap)
 	return snap, nil
 }
 
