@@ -5,7 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +21,7 @@ import (
 	"syncfiles/internal/config"
 	"syncfiles/internal/r2"
 	"syncfiles/internal/syncer"
+	"syncfiles/internal/updater"
 )
 
 type memObject struct {
@@ -552,5 +556,191 @@ func TestAppHeadlessRiskBlockEmitsEventAndDisablesAutomation(t *testing.T) {
 	// Automation toggle must have been auto-disabled when blocked.
 	if a.GetConfig().AutoUpload {
 		t.Fatalf("expected AutoUpload to be auto-disabled after risk block")
+	}
+}
+
+func TestAppVersionAndUpdateBindings(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	dstDir := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatalf("mkdir dst: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "payload.bin"), []byte("hello-update-gate"), 0o644); err != nil {
+		t.Fatalf("write payload.bin: %v", err)
+	}
+
+	exePath := filepath.Join(tmp, "r2sync.exe")
+	if err := os.WriteFile(exePath, []byte("old-app-v1.1.0"), 0o755); err != nil {
+		t.Fatalf("write fake exe: %v", err)
+	}
+	newExeBytes := []byte("new-app-v1.2.0")
+	newExeHash := sha256.Sum256(newExeBytes)
+	checksums := hex.EncodeToString(newExeHash[:]) + "  r2sync-windows-amd64.exe\n"
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/ElvisJENSEN/r2sync/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.0",
+				"html_url": "https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0",
+				"body":     "v1.2.0 notes",
+				"assets": []map[string]any{
+					{
+						"name":                 "r2sync-windows-amd64.exe",
+						"browser_download_url": srv.URL + "/download/r2sync-windows-amd64.exe",
+						"size":                 len(newExeBytes),
+					},
+					{
+						"name":                 "checksums.txt",
+						"browser_download_url": srv.URL + "/download/checksums.txt",
+						"size":                 len(checksums),
+					},
+				},
+			})
+		case "/download/r2sync-windows-amd64.exe":
+			_, _ = w.Write(newExeBytes)
+		case "/download/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sharedS3 := newMemS3()
+	rec := &eventRecorder{}
+
+	var (
+		mu              sync.Mutex
+		restartedTarget string
+	)
+	fastOpts := syncer.EngineOptions{
+		SettleWindow:            25 * time.Millisecond,
+		WatcherTickInterval:     10 * time.Millisecond,
+		InitialHeadPollInterval: 20 * time.Millisecond,
+	}
+
+	uploader, err := NewAppWithOptions(Options{
+		ConfigPath:    filepath.Join(tmp, "up-config.json"),
+		StorePath:     filepath.Join(tmp, "up-state.json"),
+		RawFactory:    func(cfg config.Config) (r2.RawS3API, error) { return sharedS3, nil },
+		EngineOptions: fastOpts,
+		EventSink:     rec.record,
+		UpdaterOptions: &updater.ManagerOptions{
+			APIBaseURL:     srv.URL,
+			CacheDir:       filepath.Join(tmp, "cache"),
+			GOOS:           "windows",
+			GOARCH:         "amd64",
+			ExecutablePath: exePath,
+			InitialDelay:   time.Hour,
+			CheckInterval:  time.Hour,
+			OnRestart: func(target string) error {
+				mu.Lock()
+				restartedTarget = target
+				mu.Unlock()
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAppWithOptions uploader: %v", err)
+	}
+	defer uploader.Shutdown(context.Background())
+
+	if gotVer := uploader.GetVersion(); gotVer != "v1.1.0" {
+		t.Fatalf("GetVersion() = %q, want %q", gotVer, "v1.1.0")
+	}
+
+	// Save config with AutoUpdate=false first so CheckForUpdate stops at StateAvailable.
+	if err := uploader.SaveConfig(config.Config{
+		Role:            config.RoleUploader,
+		SyncDir:         srcDir,
+		AccountID:       "acct-1",
+		AccessKeyID:     "ak-1",
+		SecretAccessKey: "sk-1",
+		BucketName:      "relay-bucket",
+		Prefix:          "sync-relay/",
+		AutoUpdate:      false,
+	}); err != nil {
+		t.Fatalf("uploader SaveConfig: %v", err)
+	}
+
+	st, err := uploader.CheckForUpdate()
+	if err != nil {
+		t.Fatalf("CheckForUpdate: %v", err)
+	}
+	if st.State != updater.StateAvailable {
+		t.Fatalf("CheckForUpdate state = %q, want %q", st.State, updater.StateAvailable)
+	}
+	if rec.count(EventUpdateStatus) == 0 {
+		t.Fatalf("expected %q event to be emitted", EventUpdateStatus)
+	}
+
+	// Start an active upload task so ApplyUpdate parks in waiting_idle.
+	if err := uploader.StartUpload([]string{"payload.bin"}); err != nil {
+		t.Fatalf("StartUpload: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "uploader waiting_remote", func() bool {
+		return uploader.GetTaskProgress().Phase == syncer.PhaseWaitingRemote
+	})
+
+	st, err = uploader.ApplyUpdate()
+	if err != nil {
+		t.Fatalf("ApplyUpdate while busy: %v", err)
+	}
+	if st.State != updater.StateWaitingIdle {
+		t.Fatalf("ApplyUpdate while busy state = %q, want %q", st.State, updater.StateWaitingIdle)
+	}
+	if uploader.GetUpdateStatus().State != updater.StateWaitingIdle {
+		t.Fatalf("GetUpdateStatus() = %q, want %q", uploader.GetUpdateStatus().State, updater.StateWaitingIdle)
+	}
+
+	// Completing the upload via downloader triggers Engine idle -> NotifyIdle -> applies update!
+	downloader, err := NewHeadlessApp(
+		filepath.Join(tmp, "dl-config.json"),
+		filepath.Join(tmp, "dl-state.json"),
+		func(cfg config.Config) (r2.RawS3API, error) { return sharedS3, nil },
+		nil,
+		fastOpts,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewHeadlessApp downloader: %v", err)
+	}
+	defer downloader.Shutdown(context.Background())
+
+	if err := downloader.SaveConfig(config.Config{
+		Role:            config.RoleDownloader,
+		SyncDir:         dstDir,
+		AccountID:       "acct-1",
+		AccessKeyID:     "ak-1",
+		SecretAccessKey: "sk-1",
+		BucketName:      "relay-bucket",
+		Prefix:          "sync-relay/",
+	}); err != nil {
+		t.Fatalf("downloader SaveConfig: %v", err)
+	}
+	if err := downloader.StartDownload(); err != nil {
+		t.Fatalf("StartDownload: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "update automatically applied after task became idle", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return restartedTarget == exePath
+	})
+
+	gotBytes, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read updated exe: %v", err)
+	}
+	if !bytes.Equal(gotBytes, newExeBytes) {
+		t.Fatalf("updated exe content = %q, want %q", gotBytes, newExeBytes)
 	}
 }

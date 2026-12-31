@@ -18,6 +18,8 @@ import (
 	"syncfiles/internal/r2"
 	"syncfiles/internal/state"
 	"syncfiles/internal/syncer"
+	"syncfiles/internal/updater"
+	"syncfiles/internal/version"
 )
 
 const (
@@ -26,6 +28,7 @@ const (
 	EventFilesChanged  = "files:changed"
 	EventRiskBlocked   = "risk:blocked"
 	EventConfigUpdated = "config:updated"
+	EventUpdateStatus  = "update:status"
 )
 
 // DownloaderViewData bundles pending remote relay objects, local download history, and live quota.
@@ -47,14 +50,16 @@ type RiskBlockedEvent struct {
 
 // Options configures file paths and injectable dependencies for App (supporting headless unit testing).
 type Options struct {
-	ConfigPath    string
-	StorePath     string
-	RawFactory    func(config.Config) (r2.RawS3API, error)
-	Analytics     r2.AnalyticsAPI
-	EngineOptions syncer.EngineOptions
-	EventSink     func(eventName string, data any)
-	DirPicker     func(defaultDir string) (string, error)
-	DirOpener     func(dir string) error
+	ConfigPath              string
+	StorePath               string
+	RawFactory              func(config.Config) (r2.RawS3API, error)
+	Analytics               r2.AnalyticsAPI
+	EngineOptions           syncer.EngineOptions
+	UpdaterOptions          *updater.ManagerOptions
+	EnableBackgroundUpdater bool
+	EventSink               func(eventName string, data any)
+	DirPicker               func(defaultDir string) (string, error)
+	DirOpener               func(dir string) error
 }
 
 // App binds the Go synchronization core to the Wails v2 desktop frontend.
@@ -69,6 +74,7 @@ type App struct {
 	rawFactory func(config.Config) (r2.RawS3API, error)
 	analytics  r2.AnalyticsAPI
 	engine     *syncer.Engine
+	updater    *updater.Manager
 
 	eventSink func(eventName string, data any)
 	dirPicker func(defaultDir string) (string, error)
@@ -86,8 +92,9 @@ func NewApp() (*App, error) {
 		return nil, err
 	}
 	return NewAppWithOptions(Options{
-		ConfigPath: cfgPath,
-		StorePath:  storePath,
+		ConfigPath:              cfgPath,
+		StorePath:               storePath,
+		EnableBackgroundUpdater: true,
 	})
 }
 
@@ -133,7 +140,7 @@ func NewAppWithOptions(opts Options) (*App, error) {
 			return nil, err
 		}
 	} else {
-		cfg = (config.Config{}).Normalized()
+		cfg = config.DefaultConfig()
 	}
 
 	store, err := state.NewStore(storePath)
@@ -164,7 +171,50 @@ func NewAppWithOptions(opts Options) (*App, error) {
 		dirOpener:  opts.DirOpener,
 	}
 
-	a.engine = syncer.NewEngineWithOptions(
+	uOpts := updater.ManagerOptions{}
+	if opts.UpdaterOptions != nil {
+		uOpts = *opts.UpdaterOptions
+	}
+	if uOpts.IsBusy == nil {
+		uOpts.IsBusy = func() bool {
+			a.mu.RLock()
+			eng := a.engine
+			a.mu.RUnlock()
+			if eng == nil {
+				return false
+			}
+			return eng.CurrentProgress().Active
+		}
+	}
+	origOnStatus := uOpts.OnStatus
+	uOpts.OnStatus = func(st updater.UpdateStatus) {
+		if origOnStatus != nil {
+			origOnStatus(st)
+		}
+		a.emit(EventUpdateStatus, st)
+	}
+	if uOpts.OnRestart == nil {
+		targetOS := uOpts.GOOS
+		if targetOS == "" {
+			targetOS = goruntime.GOOS
+		}
+		uOpts.OnRestart = func(targetPath string) error {
+			if err := updater.DefaultRelaunch(targetOS, targetPath); err != nil {
+				return err
+			}
+			a.mu.RLock()
+			ctx := a.ctx
+			hasRT := a.hasWailsRuntime
+			a.mu.RUnlock()
+			if hasRT && ctx != nil && ctx.Value("frontend") != nil {
+				wailsruntime.Quit(ctx)
+			}
+			return nil
+		}
+	}
+	a.updater = updater.NewManager(cfg, uOpts)
+
+	eng := syncer.NewEngineWithOptions(
 		cfgPath,
 		cfg,
 		store,
@@ -173,6 +223,9 @@ func NewAppWithOptions(opts Options) (*App, error) {
 		syncer.EngineCallbacks{
 			OnProgress: func(p syncer.TaskProgress) {
 				a.emit(EventTaskProgress, p)
+				if !p.Active && a.updater != nil {
+					a.updater.NotifyIdle()
+				}
 			},
 			OnQuota: func(snap r2.QuotaSnapshot) {
 				a.emit(EventQuotaUpdated, snap)
@@ -195,6 +248,13 @@ func NewAppWithOptions(opts Options) (*App, error) {
 		},
 		opts.EngineOptions,
 	)
+	a.mu.Lock()
+	a.engine = eng
+	a.mu.Unlock()
+
+	if opts.EnableBackgroundUpdater || opts.UpdaterOptions != nil {
+		a.updater.Start()
+	}
 
 	return a, nil
 }
@@ -212,12 +272,54 @@ func (a *App) Startup(ctx context.Context) {
 	a.mu.Unlock()
 }
 
-// Shutdown cleanly stops background watchers, auto-pollers, and in-flight transfer tasks.
+// Shutdown cleanly stops background watchers, auto-pollers, updater, and in-flight transfer tasks.
 func (a *App) Shutdown(ctx context.Context) {
 	if a.engine != nil {
 		_ = a.engine.Close()
 	}
+	if a.updater != nil {
+		a.updater.Close()
+	}
 	a.wg.Wait()
+}
+
+// GetVersion returns the normalized application version string.
+func (a *App) GetVersion() string {
+	return version.DisplayVersion()
+}
+
+// GetUpdateStatus returns the latest auto-updater lifecycle snapshot.
+func (a *App) GetUpdateStatus() updater.UpdateStatus {
+	if a.updater == nil {
+		return updater.UpdateStatus{
+			State:          updater.StateIdle,
+			CurrentVersion: version.DisplayVersion(),
+		}
+	}
+	return a.updater.Status()
+}
+
+// CheckForUpdate queries GitHub Releases for a newer version immediately.
+func (a *App) CheckForUpdate() (updater.UpdateStatus, error) {
+	if a.updater == nil {
+		return updater.UpdateStatus{
+			State:          updater.StateIdle,
+			CurrentVersion: version.DisplayVersion(),
+		}, errors.New("updater is not initialized")
+	}
+	return a.updater.CheckNow(a.baseContext())
+}
+
+// ApplyUpdate downloads (if needed), verifies SHA-256, and applies the available update
+// (or parks in waiting_idle while a sync task is active).
+func (a *App) ApplyUpdate() (updater.UpdateStatus, error) {
+	if a.updater == nil {
+		return updater.UpdateStatus{
+			State:          updater.StateIdle,
+			CurrentVersion: version.DisplayVersion(),
+		}, errors.New("updater is not initialized")
+	}
+	return a.updater.DownloadAndApply(a.baseContext())
 }
 
 // GetConfig returns the current normalized user configuration.
@@ -231,6 +333,9 @@ func (a *App) SaveConfig(cfg config.Config) error {
 		return err
 	}
 	updated := a.engine.GetConfig()
+	if a.updater != nil {
+		a.updater.UpdateConfig(updated)
+	}
 	a.emit(EventConfigUpdated, updated)
 	a.emit(EventFilesChanged, time.Now().UnixMilli())
 	return nil
