@@ -124,7 +124,7 @@ func TestConfigNormalizeAndPersist(t *testing.T) {
 	expectedKeys := []string{
 		"role", "syncDir", "accountId", "accessKeyId", "secretAccessKey",
 		"bucketName", "prefix", "cfApiToken", "autoUpload", "autoDownload", "pollIntervalSec",
-		"uploadConcurrency", "autoUpdate", "githubRepo",
+		"uploadConcurrency", "partSizeMb", "autoUpdate", "githubRepo",
 	}
 	for _, k := range expectedKeys {
 		if _, ok := rawMap[k]; !ok {
@@ -285,5 +285,101 @@ func TestConfigV1MigrationAndExplicitAutoUpdateFalse(t *testing.T) {
 	}
 	if reloaded.GitHubRepo != "ElvisJENSEN/r2sync" {
 		t.Fatalf("expected reloaded GitHubRepo %q, got %q", "ElvisJENSEN/r2sync", reloaded.GitHubRepo)
+	}
+}
+
+func TestConfigPartSizeMBNormalizationAndMigration(t *testing.T) {
+	if AutoPartSizeMB != 0 || MinPartSizeMB != 5 || MaxPartSizeMB != 512 {
+		t.Fatalf("unexpected partSizeMb constants: auto=%d min=%d max=%d",
+			AutoPartSizeMB, MinPartSizeMB, MaxPartSizeMB)
+	}
+
+	if got := DefaultConfig().PartSizeMB; got != 0 {
+		t.Fatalf("DefaultConfig().PartSizeMB = %d, want 0", got)
+	}
+
+	tmpDir := t.TempDir()
+
+	// Loading legacy JSON without "partSizeMb" yields PartSizeMB == 0.
+	legacyPath := filepath.Join(tmpDir, "legacy.json")
+	legacyRaw := `{
+  "role": "uploader",
+  "syncDir": "/tmp/sync",
+  "accountId": "acc-1",
+  "accessKeyId": "ak-1",
+  "secretAccessKey": "sk-1",
+  "bucketName": "bucket-1",
+  "prefix": "relay",
+  "pollIntervalSec": 60,
+  "uploadConcurrency": 8,
+  "autoUpdate": true
+}`
+	if err := os.WriteFile(legacyPath, []byte(legacyRaw), 0o600); err != nil {
+		t.Fatalf("WriteFile legacy config: %v", err)
+	}
+	legacyCfg, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy config: %v", err)
+	}
+	if legacyCfg.PartSizeMB != 0 {
+		t.Fatalf("legacy config PartSizeMB = %d, want 0", legacyCfg.PartSizeMB)
+	}
+
+	// Normalization table: -10 -> 0, 0 -> 0, 1 -> 5, 4 -> 5, 5 -> 5, 64 -> 64, 512 -> 512, 1024 -> 512.
+	normCases := []struct {
+		in   int
+		want int
+	}{
+		{-10, 0},
+		{0, 0},
+		{1, 5},
+		{4, 5},
+		{5, 5},
+		{64, 64},
+		{512, 512},
+		{1024, 512},
+	}
+	for _, tc := range normCases {
+		got := (Config{PartSizeMB: tc.in}).Normalized().PartSizeMB
+		if got != tc.want {
+			t.Errorf("(Config{PartSizeMB: %d}).Normalized().PartSizeMB = %d, want %d", tc.in, got, tc.want)
+		}
+
+		// Also verify hand-edited JSON loads with identical normalization.
+		handPath := filepath.Join(tmpDir, "hand-edited.json")
+		handJSON, err := json.Marshal(map[string]any{
+			"role":       "uploader",
+			"partSizeMb": tc.in,
+		})
+		if err != nil {
+			t.Fatalf("Marshal hand JSON: %v", err)
+		}
+		if err := os.WriteFile(handPath, handJSON, 0o600); err != nil {
+			t.Fatalf("WriteFile hand JSON: %v", err)
+		}
+		loadedHand, err := Load(handPath)
+		if err != nil {
+			t.Fatalf("Load hand JSON(%d): %v", tc.in, err)
+		}
+		if loadedHand.PartSizeMB != tc.want {
+			t.Errorf("Load hand JSON(partSizeMb=%d) -> %d, want %d", tc.in, loadedHand.PartSizeMB, tc.want)
+		}
+	}
+
+	// Save + Load round-trip preserves PartSizeMB: 32 and PartSizeMB: 0.
+	for _, roundTripVal := range []int{32, 0} {
+		rtPath := filepath.Join(tmpDir, "roundtrip.json")
+		cfg := DefaultConfig()
+		cfg.PartSizeMB = roundTripVal
+		if err := Save(rtPath, cfg); err != nil {
+			t.Fatalf("Save(PartSizeMB=%d) failed: %v", roundTripVal, err)
+		}
+		gotCfg, err := Load(rtPath)
+		if err != nil {
+			t.Fatalf("Load(PartSizeMB=%d) failed: %v", roundTripVal, err)
+		}
+		if gotCfg.PartSizeMB != roundTripVal {
+			t.Fatalf("round-trip PartSizeMB = %d, want %d", gotCfg.PartSizeMB, roundTripVal)
+		}
 	}
 }

@@ -92,7 +92,7 @@ func NewQuotaGuard(
 		raw = tm.Raw()
 	}
 	if partSize <= 0 {
-		if tm != nil && tm.PartSize() > 0 {
+		if tm != nil && !tm.fromConfigMB && tm.PartSize() > 0 {
 			partSize = tm.PartSize()
 		} else {
 			partSize = PartSizeBytes
@@ -125,6 +125,25 @@ func (g *QuotaGuard) rawClient() RawS3API {
 		return g.tm.Raw()
 	}
 	return nil
+}
+
+func (g *QuotaGuard) resolvePartSizing(norm config.Config) (func(int64) int64, int64) {
+	if g.partSize > 0 && g.partSize != PartSizeBytes {
+		override := g.partSize
+		return func(segSize int64) int64 {
+			return EffectiveFixedUploadPartSize(segSize, override)
+		}, override
+	}
+	partBytes, fixed := ResolvePartSizeConfig(norm.PartSizeMB)
+	if fixed {
+		return func(segSize int64) int64 {
+			return EffectiveFixedUploadPartSize(segSize, partBytes)
+		}, partBytes
+	}
+	concurrency := norm.UploadConcurrency
+	return func(segSize int64) int64 {
+		return EffectiveUploadPartSize(segSize, PartSizeBytes, concurrency)
+	}, PartSizeBytes
 }
 
 // InspectQuota fetches current storage and Class A/B operation usage conservatively across
@@ -217,10 +236,11 @@ func (g *QuotaGuard) inspectQuota(
 		return QuotaSnapshot{}, false, errors.New("raw S3 client is nil")
 	}
 
+	_, downloadChunkSize := g.resolvePartSizing(norm)
 	var inspectA, inspectB int64
 	helperTM := &TransferManager{
 		raw:      raw,
-		partSize: g.partSize,
+		partSize: downloadChunkSize,
 		onOps: func(a, b int64) {
 			inspectA += a
 			inspectB += b
@@ -351,10 +371,11 @@ func (g *QuotaGuard) PreFlightUploadSegments(
 	}
 
 	norm := cfg.Normalized()
+	uploadPartSizeFn, downloadChunkSize := g.resolvePartSizing(norm)
 	estS := currentSegSize
 	var estA, estB int64
 	for idx, segSize := range remainingSegSizes {
-		effPart := EffectiveUploadPartSize(segSize, g.partSize, norm.UploadConcurrency)
+		effPart := uploadPartSizeFn(segSize)
 		var uploadA int64
 		if segSize <= effPart {
 			uploadA = 1
@@ -365,7 +386,7 @@ func (g *QuotaGuard) PreFlightUploadSegments(
 
 		downloadChunks := int64(1)
 		if segSize > 0 {
-			downloadChunks = ceilDiv(segSize, g.partSize)
+			downloadChunks = ceilDiv(segSize, downloadChunkSize)
 		}
 		estB += downloadChunks + uploadReservedHeadPollsB + uploadReservedDownstreamB
 
@@ -412,6 +433,9 @@ func (g *QuotaGuard) PreFlightDownload(
 		return QuotaSnapshot{}, nil, err
 	}
 
+	norm := cfg.Normalized()
+	_, downloadChunkSize := g.resolvePartSizing(norm)
+
 	const estS int64 = 0
 	var (
 		estA     int64
@@ -422,7 +446,7 @@ func (g *QuotaGuard) PreFlightDownload(
 	for _, obj := range snap.RelayPendingObjects {
 		chunks := int64(1)
 		if obj.Size > 0 {
-			chunks = ceilDiv(obj.Size, g.partSize)
+			chunks = ceilDiv(obj.Size, downloadChunkSize)
 		}
 		chunkSum += chunks
 	}

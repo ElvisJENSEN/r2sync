@@ -839,3 +839,142 @@ func TestPreFlightUploadSegmentsBlocksWhenRemainingTotalOpsExceed95Percent(t *te
 		t.Fatalf("expected normalized pending segment metadata in snapshot, got %+v", snap.RelayPendingObjects)
 	}
 }
+
+func TestQuotaPreFlightCustomPartSizeMB(t *testing.T) {
+	const size128MiB = int64(128) * 1024 * 1024
+
+	// 1. PreFlightUpload for 128 MiB at UploadConcurrency = 8:
+	//    - PartSizeMB = 0:  uploadA = 2 + 8 = 10 (+ 4 downstream = 14), downloadChunks = 2 (+ 60 + 5 = 67)
+	//    - PartSizeMB = 64: uploadA = 2 + 2 = 4  (+ 4 downstream = 8),  downloadChunks = 2 (+ 60 + 5 = 67)
+	//    - PartSizeMB = 16: uploadA = 2 + 8 = 10 (+ 4 downstream = 14), downloadChunks = 8 (+ 60 + 5 = 73)
+	uploadCases := []struct {
+		name       string
+		partSizeMB int
+		wantEstA   int64
+		wantEstB   int64
+	}{
+		{name: "auto_0_adaptive_16MiB_upload_64MiB_download", partSizeMB: 0, wantEstA: 14, wantEstB: 67},
+		{name: "fixed_64MiB_upload_and_download", partSizeMB: 64, wantEstA: 8, wantEstB: 67},
+		{name: "fixed_16MiB_upload_and_download", partSizeMB: 16, wantEstA: 14, wantEstB: 73},
+	}
+
+	for _, tc := range uploadCases {
+		t.Run("upload_"+tc.name, func(t *testing.T) {
+			fake := newFakeRawS3()
+			tm := NewTransferManagerForConfig(fake, tc.partSizeMB, 8, nil)
+			// Trigger QuotaExceededError on Class A boundary so we can inspect exact EstClassADelta & EstClassBDelta.
+			analytics := &staticAnalytics{
+				result: AccountAnalytics{
+					ClassAOps:         SafeClassALimitOps - (tc.wantEstA - 1),
+					AnalyticsVerified: true,
+				},
+			}
+			guard := NewQuotaGuard(fake, tm, analytics, newTestStore(t), 0)
+
+			cfg := sampleQuotaConfig("cf-token")
+			cfg.UploadConcurrency = 8
+			cfg.PartSizeMB = tc.partSizeMB
+
+			_, err := guard.PreFlightUpload(context.Background(), cfg, size128MiB)
+			var qErr *QuotaExceededError
+			if !errors.As(err, &qErr) {
+				t.Fatalf("expected *QuotaExceededError at boundary, got %v", err)
+			}
+			if qErr.EstClassADelta != tc.wantEstA || qErr.EstClassBDelta != tc.wantEstB {
+				t.Fatalf("PartSizeMB=%d upload deltas=(A:%d, B:%d), want (A:%d, B:%d)",
+					tc.partSizeMB, qErr.EstClassADelta, qErr.EstClassBDelta, tc.wantEstA, tc.wantEstB)
+			}
+
+			// One op lower must pass cleanly.
+			analyticsPass := &staticAnalytics{
+				result: AccountAnalytics{
+					ClassAOps:         SafeClassALimitOps - tc.wantEstA,
+					AnalyticsVerified: true,
+				},
+			}
+			guardPass := NewQuotaGuard(fake, tm, analyticsPass, newTestStore(t), PartSizeBytes)
+			if _, err := guardPass.PreFlightUpload(context.Background(), cfg, size128MiB); err != nil {
+				t.Fatalf("PartSizeMB=%d expected PreFlightUpload at exact Class A limit to pass, got %v", tc.partSizeMB, err)
+			}
+		})
+	}
+
+	// Also verify > 50 GiB segment with fixed 5 MiB clamps upload part size to 7 MiB (8778 parts <= 10,000) in QuotaGuard.
+	t.Run("upload_60GiB_fixed_5MiB_clamps_to_10000_parts_ceiling", func(t *testing.T) {
+		const sixtyGiB = int64(60) * 1024 * 1024 * 1024
+		fake := newFakeRawS3()
+		tm := NewTransferManagerForConfig(fake, 5, 8, nil)
+		// ceilDiv(60 GiB, 7 MiB) = 8778 upload parts -> uploadA = 2 + 8778 = 8780 -> estA = 8780 + 4 = 8784
+		// downloadChunks uses 5 MiB Range requests: ceilDiv(60 GiB, 5 MiB) = 12288 -> estB = 12288 + 60 + 5 = 12353
+		const (
+			wantEstA = int64(8784)
+			wantEstB = int64(12353)
+		)
+		analytics := &staticAnalytics{
+			result: AccountAnalytics{
+				ClassAOps:         SafeClassALimitOps - (wantEstA - 1),
+				AnalyticsVerified: true,
+			},
+		}
+		guard := NewQuotaGuard(fake, tm, analytics, newTestStore(t), PartSizeBytes)
+		cfg := sampleQuotaConfig("cf-token")
+		cfg.PartSizeMB = 5
+		cfg.UploadConcurrency = 8
+
+		_, err := guard.PreFlightUploadSegments(context.Background(), cfg, DefaultRelaySegmentBytes, []int64{sixtyGiB})
+		var qErr *QuotaExceededError
+		if !errors.As(err, &qErr) {
+			t.Fatalf("expected *QuotaExceededError, got %v", err)
+		}
+		if qErr.EstClassADelta != wantEstA || qErr.EstClassBDelta != wantEstB {
+			t.Fatalf("60 GiB @ 5 MiB deltas=(A:%d, B:%d), want (A:%d, B:%d)",
+				qErr.EstClassADelta, qErr.EstClassBDelta, wantEstA, wantEstB)
+		}
+	})
+
+	// 2. PreFlightDownload with a pending 128 MiB object:
+	//    - PartSizeMB = 0 or 64: 2 range chunks -> estB = 2 + 2*1 + 1 = 5 (estA = 2)
+	//    - PartSizeMB = 16:      8 range chunks -> estB = 8 + 2*1 + 1 = 11 (estA = 2)
+	downloadCases := []struct {
+		name       string
+		partSizeMB int
+		wantChunks int64
+	}{
+		{name: "auto_0_64MiB_chunks", partSizeMB: 0, wantChunks: 2},
+		{name: "fixed_64MiB_chunks", partSizeMB: 64, wantChunks: 2},
+		{name: "fixed_16MiB_chunks", partSizeMB: 16, wantChunks: 8},
+	}
+
+	for _, tc := range downloadCases {
+		t.Run("download_"+tc.name, func(t *testing.T) {
+			fake := newFakeRawS3()
+			// Seed a lightweight fake object whose len(data) == 128 MiB.
+			fake.objects["sync-relay/files/pending128.bin"] = &fakeStoredObject{
+				data: make([]byte, size128MiB),
+			}
+
+			wantEstB := tc.wantChunks + 2*1 + 1
+			tm := NewTransferManagerForConfig(fake, tc.partSizeMB, 8, nil)
+			analytics := &staticAnalytics{
+				result: AccountAnalytics{
+					ClassBOps:         SafeClassBLimitOps - (wantEstB - 1),
+					AnalyticsVerified: true,
+				},
+			}
+			guard := NewQuotaGuard(fake, tm, analytics, newTestStore(t), 0)
+
+			cfg := sampleQuotaConfig("cf-token")
+			cfg.PartSizeMB = tc.partSizeMB
+
+			_, _, err := guard.PreFlightDownload(context.Background(), cfg)
+			var qErr *QuotaExceededError
+			if !errors.As(err, &qErr) {
+				t.Fatalf("PartSizeMB=%d expected *QuotaExceededError on Class B boundary, got %v", tc.partSizeMB, err)
+			}
+			if qErr.EstClassADelta != 2 || qErr.EstClassBDelta != wantEstB {
+				t.Fatalf("PartSizeMB=%d download deltas=(A:%d, B:%d), want (A:2, B:%d)",
+					tc.partSizeMB, qErr.EstClassADelta, qErr.EstClassBDelta, wantEstB)
+			}
+		})
+	}
+}

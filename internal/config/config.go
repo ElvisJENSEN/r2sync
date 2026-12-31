@@ -26,6 +26,10 @@ const (
 	DefaultUploadConcurrency = 8
 	MinUploadConcurrency     = 1
 	MaxUploadConcurrency     = 16
+
+	AutoPartSizeMB = 0
+	MinPartSizeMB  = 5
+	MaxPartSizeMB  = 512
 )
 
 // Config holds persisted user settings and Cloudflare R2 credentials.
@@ -42,6 +46,7 @@ type Config struct {
 	AutoDownload      bool   `json:"autoDownload"`
 	PollIntervalSec   int    `json:"pollIntervalSec"`
 	UploadConcurrency int    `json:"uploadConcurrency"`
+	PartSizeMB        int    `json:"partSizeMb"`
 	AutoUpdate        bool   `json:"autoUpdate"`
 	GitHubRepo        string `json:"githubRepo"`
 }
@@ -103,6 +108,14 @@ func (c Config) Normalized() Config {
 		c.UploadConcurrency = DefaultUploadConcurrency
 	} else if c.UploadConcurrency > MaxUploadConcurrency {
 		c.UploadConcurrency = MaxUploadConcurrency
+	}
+
+	if c.PartSizeMB <= AutoPartSizeMB {
+		c.PartSizeMB = AutoPartSizeMB
+	} else if c.PartSizeMB < MinPartSizeMB {
+		c.PartSizeMB = MinPartSizeMB
+	} else if c.PartSizeMB > MaxPartSizeMB {
+		c.PartSizeMB = MaxPartSizeMB
 	}
 
 	c.GitHubRepo = version.NormalizeGitHubRepo(c.GitHubRepo)

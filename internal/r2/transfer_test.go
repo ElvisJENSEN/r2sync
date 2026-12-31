@@ -2231,3 +2231,193 @@ func TestFinalSegmentPostRenameDeleteFailureAndContiguity(t *testing.T) {
 		}
 	})
 }
+
+type partSizeRecordingRawS3 struct {
+	*fakeRawS3
+	partMu    sync.Mutex
+	partSizes map[int32]int64
+}
+
+func (r *partSizeRecordingRawS3) UploadPart(ctx context.Context, key, uploadID string, partNumber int32, body io.Reader, size int64) (string, error) {
+	r.partMu.Lock()
+	if r.partSizes == nil {
+		r.partSizes = make(map[int32]int64)
+	}
+	r.partSizes[partNumber] = size
+	r.partMu.Unlock()
+	return r.fakeRawS3.UploadPart(ctx, key, uploadID, partNumber, body, size)
+}
+
+func TestResolvePartSizeConfigAndFixed64MiB(t *testing.T) {
+	if MinPartSizeMB != 5 || MaxPartSizeMB != 512 {
+		t.Fatalf("unexpected r2 part size bounds: min=%d max=%d", MinPartSizeMB, MaxPartSizeMB)
+	}
+
+	resolveCases := []struct {
+		in        int
+		wantBytes int64
+		wantFixed bool
+	}{
+		{0, PartSizeBytes, false},
+		{-5, PartSizeBytes, false},
+		{3, 5 * 1024 * 1024, true},
+		{5, 5 * 1024 * 1024, true},
+		{64, 64 * 1024 * 1024, true},
+		{512, 512 * 1024 * 1024, true},
+		{999, 512 * 1024 * 1024, true},
+	}
+	for _, tc := range resolveCases {
+		gotBytes, gotFixed := ResolvePartSizeConfig(tc.in)
+		if gotBytes != tc.wantBytes || gotFixed != tc.wantFixed {
+			t.Fatalf("ResolvePartSizeConfig(%d) = (%d, %v), want (%d, %v)",
+				tc.in, gotBytes, gotFixed, tc.wantBytes, tc.wantFixed)
+		}
+	}
+
+	// Verify FixedPartSize() getter across constructors.
+	if tmDefault := NewTransferManagerWithConcurrency(newFakeRawS3(), PartSizeBytes, 8, nil); tmDefault.FixedPartSize() {
+		t.Fatal("expected NewTransferManagerWithConcurrency(..., PartSizeBytes, ...) FixedPartSize() == false")
+	}
+	if tmByteOverride := NewTransferManagerWithConcurrency(newFakeRawS3(), 1024, 8, nil); !tmByteOverride.FixedPartSize() {
+		t.Fatal("expected NewTransferManagerWithConcurrency(..., 1024, ...) FixedPartSize() == true")
+	}
+
+	// 1. 128 MiB payload at concurrency = 8:
+	//    - Auto (partSizeMB = 0): adaptive 16 MiB -> 8 parts
+	//    - Fixed 64 MiB (partSizeMB = 64): fixed 64 MiB -> 2 parts
+	dir := t.TempDir()
+	const size128MiB = 128 * 1024 * 1024
+	buf128 := make([]byte, size128MiB)
+	buf128[0] = 0xAA
+	buf128[size128MiB/2] = 0x55
+	buf128[size128MiB-1] = 0xEE
+	sum128 := sha256.Sum256(buf128)
+	sha128 := hex.EncodeToString(sum128[:])
+
+	path128 := filepath.Join(dir, "payload128.bin")
+	if err := os.WriteFile(path128, buf128, 0o600); err != nil {
+		t.Fatalf("write 128 MiB file: %v", err)
+	}
+	buf128 = nil // release slice so fakeRawS3 doesn't hold extra copy
+
+	{
+		recAuto := &partSizeRecordingRawS3{fakeRawS3: newFakeRawS3()}
+		tmAuto := NewTransferManagerForConfig(recAuto, 0, 8, nil)
+		if tmAuto.FixedPartSize() || tmAuto.PartSize() != PartSizeBytes {
+			t.Fatalf("tmAuto FixedPartSize=%v PartSize=%d, want false / %d", tmAuto.FixedPartSize(), tmAuto.PartSize(), PartSizeBytes)
+		}
+		if err := tmAuto.UploadFile(context.Background(), path128, "sync-relay/files/auto128.bin", sha128, 1770000000, nil); err != nil {
+			t.Fatalf("tmAuto.UploadFile(128 MiB) failed: %v", err)
+		}
+		if recAuto.uploadPartCalls != 8 {
+			t.Fatalf("auto (partSizeMB=0, concurrency=8) UploadPart calls=%d, want 8 (16 MiB parts)", recAuto.uploadPartCalls)
+		}
+		for p := int32(1); p <= 8; p++ {
+			if recAuto.partSizes[p] != 16*1024*1024 {
+				t.Fatalf("auto part %d size=%d, want %d", p, recAuto.partSizes[p], 16*1024*1024)
+			}
+		}
+	}
+
+	{
+		recFixed64 := &partSizeRecordingRawS3{fakeRawS3: newFakeRawS3()}
+		tmFixed64 := NewTransferManagerForConfig(recFixed64, 64, 8, nil)
+		if !tmFixed64.FixedPartSize() || tmFixed64.PartSize() != 64*1024*1024 {
+			t.Fatalf("tmFixed64 FixedPartSize=%v PartSize=%d, want true / %d", tmFixed64.FixedPartSize(), tmFixed64.PartSize(), 64*1024*1024)
+		}
+		if err := tmFixed64.UploadFile(context.Background(), path128, "sync-relay/files/fixed64.bin", sha128, 1770000000, nil); err != nil {
+			t.Fatalf("tmFixed64.UploadFile(128 MiB) failed: %v", err)
+		}
+		if recFixed64.uploadPartCalls != 2 {
+			t.Fatalf("fixed 64 MiB (partSizeMB=64, concurrency=8) UploadPart calls=%d, want 2 (64 MiB parts)", recFixed64.uploadPartCalls)
+		}
+		for p := int32(1); p <= 2; p++ {
+			if recFixed64.partSizes[p] != 64*1024*1024 {
+				t.Fatalf("fixed64 part %d size=%d, want %d", p, recFixed64.partSizes[p], 64*1024*1024)
+			}
+		}
+	}
+	_ = os.Remove(path128)
+
+	// 2. Fixed 5 MiB (partSizeMB = 5, concurrency = 4) on a 12 MiB file:
+	//    - Upload: 3 parts (5 MiB, 5 MiB, 2 MiB)
+	//    - Download: 3 GetRange calls (5 MiB, 5 MiB, 2 MiB)
+	const (
+		fiveMiB   = 5 * 1024 * 1024
+		twoMiB    = 2 * 1024 * 1024
+		twelveMiB = 12 * 1024 * 1024
+	)
+	buf12, sha12 := deterministicBytes(twelveMiB, 71)
+	path12 := filepath.Join(dir, "payload12.bin")
+	if err := os.WriteFile(path12, buf12, 0o600); err != nil {
+		t.Fatalf("write 12 MiB file: %v", err)
+	}
+
+	rec5 := &partSizeRecordingRawS3{fakeRawS3: newFakeRawS3()}
+	tm5 := NewTransferManagerForConfig(rec5, 5, 4, nil)
+	if !tm5.FixedPartSize() || tm5.PartSize() != fiveMiB {
+		t.Fatalf("tm5 FixedPartSize=%v PartSize=%d, want true / %d", tm5.FixedPartSize(), tm5.PartSize(), fiveMiB)
+	}
+	const key12 = "sync-relay/files/twelve.bin"
+	if err := tm5.UploadFile(context.Background(), path12, key12, sha12, 1770000123, nil); err != nil {
+		t.Fatalf("tm5.UploadFile(12 MiB) failed: %v", err)
+	}
+	if rec5.uploadPartCalls != 3 {
+		t.Fatalf("5 MiB on 12 MiB UploadPart calls=%d, want 3", rec5.uploadPartCalls)
+	}
+	wantPartSizes := map[int32]int64{1: fiveMiB, 2: fiveMiB, 3: twoMiB}
+	for p, wantSz := range wantPartSizes {
+		if rec5.partSizes[p] != wantSz {
+			t.Fatalf("upload part %d size=%d, want %d", p, rec5.partSizes[p], wantSz)
+		}
+	}
+
+	dlRoot := filepath.Join(dir, "downloads")
+	dlObj := ObjectMeta{
+		Key:       key12,
+		RelPath:   "twelve.bin",
+		Size:      twelveMiB,
+		SHA256:    sha12,
+		OrigMtime: 1770000123,
+	}
+	dstPath, err := tm5.DownloadAndCleanup(context.Background(), dlObj, dlRoot, nil)
+	if err != nil {
+		t.Fatalf("tm5.DownloadAndCleanup(12 MiB) failed: %v", err)
+	}
+	gotDL, err := os.ReadFile(dstPath)
+	if err != nil || !bytes.Equal(gotDL, buf12) {
+		t.Fatalf("downloaded 12 MiB payload mismatch: err=%v len=%d", err, len(gotDL))
+	}
+	wantRanges := []rangeCall{
+		{key: key12, offset: 0, length: fiveMiB},
+		{key: key12, offset: fiveMiB, length: fiveMiB},
+		{key: key12, offset: 2 * fiveMiB, length: twoMiB},
+	}
+	if len(rec5.getRangeCalls) != len(wantRanges) {
+		t.Fatalf("GetRange call count=%d, want %d (%+v)", len(rec5.getRangeCalls), len(wantRanges), rec5.getRangeCalls)
+	}
+	for i, wantRC := range wantRanges {
+		if rec5.getRangeCalls[i] != wantRC {
+			t.Fatalf("GetRange[%d]=%+v, want %+v", i, rec5.getRangeCalls[i], wantRC)
+		}
+	}
+}
+
+func TestEffectiveFixedUploadPartSize10000PartsClamp(t *testing.T) {
+	const (
+		sixtyGiB = int64(60) * 1024 * 1024 * 1024
+		fiveMiB  = int64(5) * 1024 * 1024
+		sevenMiB = int64(7) * 1024 * 1024
+	)
+	got60GiB := EffectiveFixedUploadPartSize(sixtyGiB, fiveMiB)
+	if got60GiB != sevenMiB {
+		t.Fatalf("EffectiveFixedUploadPartSize(60 GiB, 5 MiB) = %d, want %d (7 MiB)", got60GiB, sevenMiB)
+	}
+	if parts := ceilDiv(sixtyGiB, got60GiB); parts > maxMultipartParts {
+		t.Fatalf("clamped part count=%d exceeds %d", parts, maxMultipartParts)
+	}
+
+	if gotSmall := EffectiveFixedUploadPartSize(5000, 1024); gotSmall != 1024 {
+		t.Fatalf("EffectiveFixedUploadPartSize(5000, 1024) = %d, want 1024", gotSmall)
+	}
+}

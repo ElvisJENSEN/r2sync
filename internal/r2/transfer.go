@@ -46,11 +46,13 @@ type partMeta struct {
 // TransferManager coordinates streaming multipart uploads, resumable range downloads,
 // stale multipart cleanup, remote ledger I/O, and Class A/B operation accounting.
 type TransferManager struct {
-	raw          RawS3API
-	partSize     int64
-	concurrency  int
-	onOps        OpsCounterFunc
-	retryBackoff time.Duration
+	raw           RawS3API
+	partSize      int64
+	fixedPartSize bool
+	fromConfigMB  bool
+	concurrency   int
+	onOps         OpsCounterFunc
+	retryBackoff  time.Duration
 }
 
 // NewTransferManager creates a TransferManager with the default upload concurrency.
@@ -60,15 +62,32 @@ func NewTransferManager(raw RawS3API, partSize int64, onOps OpsCounterFunc) *Tra
 
 // NewTransferManagerWithConcurrency creates a TransferManager with explicit per-file upload concurrency.
 func NewTransferManagerWithConcurrency(raw RawS3API, partSize int64, concurrency int, onOps OpsCounterFunc) *TransferManager {
+	fixed := partSize > 0 && partSize != PartSizeBytes
 	if partSize <= 0 {
 		partSize = PartSizeBytes
 	}
 	return &TransferManager{
-		raw:          raw,
-		partSize:     partSize,
-		concurrency:  normalizeUploadConcurrency(concurrency),
-		onOps:        onOps,
-		retryBackoff: defaultRetryBackoff,
+		raw:           raw,
+		partSize:      partSize,
+		fixedPartSize: fixed,
+		concurrency:   normalizeUploadConcurrency(concurrency),
+		onOps:         onOps,
+		retryBackoff:  defaultRetryBackoff,
+	}
+}
+
+// NewTransferManagerForConfig creates a TransferManager from Config.PartSizeMB (0 = auto 16..64 MiB
+// adaptive upload / 64 MiB download; 5..512 = fixed MiB upload and download chunk size).
+func NewTransferManagerForConfig(raw RawS3API, partSizeMB int, concurrency int, onOps OpsCounterFunc) *TransferManager {
+	partSize, fixed := ResolvePartSizeConfig(partSizeMB)
+	return &TransferManager{
+		raw:           raw,
+		partSize:      partSize,
+		fixedPartSize: fixed,
+		fromConfigMB:  true,
+		concurrency:   normalizeUploadConcurrency(concurrency),
+		onOps:         onOps,
+		retryBackoff:  defaultRetryBackoff,
 	}
 }
 
@@ -80,6 +99,11 @@ func (m *TransferManager) Raw() RawS3API {
 // PartSize returns the configured multipart and HTTP Range chunk size in bytes.
 func (m *TransferManager) PartSize() int64 {
 	return m.partSize
+}
+
+// FixedPartSize reports whether upload part sizing uses a fixed chunk size instead of adaptive 16..64 MiB sizing.
+func (m *TransferManager) FixedPartSize() bool {
+	return m.fixedPartSize
 }
 
 // Concurrency returns the normalized per-file upload worker count (1..16).
@@ -261,7 +285,12 @@ func (m *TransferManager) uploadFileRange(
 
 	emitProgress(0)
 
-	effPartSize := EffectiveUploadPartSize(payloadSize, m.partSize, m.Concurrency())
+	var effPartSize int64
+	if m.fixedPartSize {
+		effPartSize = EffectiveFixedUploadPartSize(payloadSize, m.partSize)
+	} else {
+		effPartSize = EffectiveUploadPartSize(payloadSize, m.partSize, m.Concurrency())
+	}
 
 	// Single-part upload when payload <= effective part size (including 0 B and exact threshold).
 	if payloadSize <= effPartSize {

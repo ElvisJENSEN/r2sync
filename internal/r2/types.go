@@ -25,6 +25,10 @@ const (
 	MinUploadConcurrency = config.MinUploadConcurrency
 	// MaxUploadConcurrency is the maximum configurable upload worker count.
 	MaxUploadConcurrency = config.MaxUploadConcurrency
+	// MinPartSizeMB is the minimum custom multipart/range chunk size in MiB (R2 S3 5 MiB floor).
+	MinPartSizeMB = config.MinPartSizeMB
+	// MaxPartSizeMB is the maximum custom multipart/range chunk size in MiB.
+	MaxPartSizeMB = config.MaxPartSizeMB
 	// DefaultRelaySegmentBytes is the default single-segment ceiling (8.00 decimal GB).
 	DefaultRelaySegmentBytes int64 = 8_000_000_000
 	// MaxPartRetries is the maximum number of retry attempts per part after an initial failure.
@@ -126,6 +130,38 @@ func isAllASCIIDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// ResolvePartSizeConfig resolves a configured MiB part size into byte chunk size and whether
+// fixed-size chunking is active (partSizeMB <= 0 selects Auto mode with 64 MiB base / adaptive upload).
+func ResolvePartSizeConfig(partSizeMB int) (partSizeBytes int64, fixed bool) {
+	if partSizeMB <= config.AutoPartSizeMB {
+		return PartSizeBytes, false
+	}
+	mb := partSizeMB
+	if mb < MinPartSizeMB {
+		mb = MinPartSizeMB
+	} else if mb > MaxPartSizeMB {
+		mb = MaxPartSizeMB
+	}
+	return int64(mb) * oneMiBBytes, true
+}
+
+// EffectiveFixedUploadPartSize returns the upload part size in bytes when fixed part sizing is enabled,
+// raising it to a 1 MiB-aligned multiple only if payloadSize would exceed S3's 10,000-part limit.
+func EffectiveFixedUploadPartSize(payloadSize, fixedPartSize int64) int64 {
+	if fixedPartSize <= 0 {
+		fixedPartSize = PartSizeBytes
+	}
+	target := fixedPartSize
+	if payloadSize > 0 && ceilDiv(payloadSize, target) > maxMultipartParts {
+		minForLimit := ceilDiv(payloadSize, maxMultipartParts)
+		minForLimit = ceilDiv(minForLimit, oneMiBBytes) * oneMiBBytes
+		if minForLimit > target {
+			target = minForLimit
+		}
+	}
+	return target
 }
 
 // EffectiveUploadPartSize returns the upload part size in bytes for payloadSize and concurrency.
