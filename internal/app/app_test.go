@@ -40,14 +40,29 @@ func (o *memObject) size() int64 {
 	return int64(len(o.data))
 }
 
+type memMultipart struct {
+	key      string
+	metadata map[string]string
+	parts    map[int32][]byte
+}
+
 type memS3 struct {
-	mu      sync.Mutex
-	objects map[string]*memObject
+	mu                   sync.Mutex
+	objects              map[string]*memObject
+	multiparts           map[string]*memMultipart
+	mpSeq                int
+	putByKey             map[string]int
+	createMultipartByKey map[string]int
+	uploadPartSizesByKey map[string]map[int32]int64
 }
 
 func newMemS3() *memS3 {
 	return &memS3{
-		objects: make(map[string]*memObject),
+		objects:              make(map[string]*memObject),
+		multiparts:           make(map[string]*memMultipart),
+		putByKey:             make(map[string]int),
+		createMultipartByKey: make(map[string]int),
+		uploadPartSizesByKey: make(map[string]map[int32]int64),
 	}
 }
 
@@ -76,6 +91,7 @@ func (m *memS3) PutSingle(ctx context.Context, key string, body io.Reader, size 
 	}
 	sum := sha256.Sum256(raw)
 	m.mu.Lock()
+	m.putByKey[key]++
 	m.objects[key] = &memObject{
 		data:         raw,
 		metadata:     metaCopy,
@@ -87,15 +103,71 @@ func (m *memS3) PutSingle(ctx context.Context, key string, body io.Reader, size 
 }
 
 func (m *memS3) CreateMultipart(ctx context.Context, key string, metadata map[string]string) (string, error) {
-	return "mp-1", nil
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	metaCopy := make(map[string]string, len(metadata))
+	for k, v := range metadata {
+		metaCopy[strings.ToLower(k)] = v
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mpSeq++
+	id := "mp-" + strconv.Itoa(m.mpSeq)
+	m.createMultipartByKey[key]++
+	m.multiparts[id] = &memMultipart{
+		key:      key,
+		metadata: metaCopy,
+		parts:    make(map[int32][]byte),
+	}
+	return id, nil
 }
 
 func (m *memS3) UploadPart(ctx context.Context, key, uploadID string, partNumber int32, body io.Reader, size int64) (string, error) {
-	_, _ = io.Copy(io.Discard, body)
-	return "etag-part", nil
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	etag := hex.EncodeToString(sum[:8])
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mp, ok := m.multiparts[uploadID]; ok && mp.key == key {
+		mp.parts[partNumber] = raw
+	}
+	if m.uploadPartSizesByKey[key] == nil {
+		m.uploadPartSizesByKey[key] = make(map[int32]int64)
+	}
+	m.uploadPartSizesByKey[key][partNumber] = size
+	return etag, nil
 }
 
 func (m *memS3) CompleteMultipart(ctx context.Context, key, uploadID string, parts []r2.CompletedPart) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mp, ok := m.multiparts[uploadID]
+	if !ok {
+		return nil
+	}
+	var buf bytes.Buffer
+	for _, p := range parts {
+		buf.Write(mp.parts[p.PartNumber])
+	}
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	m.objects[key] = &memObject{
+		data:         append([]byte(nil), raw...),
+		metadata:     mp.metadata,
+		etag:         hex.EncodeToString(sum[:8]),
+		lastModified: time.Now().UTC(),
+	}
+	delete(m.multiparts, uploadID)
 	return nil
 }
 
@@ -862,5 +934,140 @@ func TestAppShutdownDoesNotTriggerWaitingIdleUpdate(t *testing.T) {
 	gotExe, err := os.ReadFile(exePath)
 	if err != nil || !bytes.Equal(gotExe, origExe) {
 		t.Fatalf("exe must stay untouched on shutdown, got %q (err=%v)", gotExe, err)
+	}
+}
+
+func TestAppCustomPartSizeConfigAndTestConnection(t *testing.T) {
+	const miB = int64(1024 * 1024)
+
+	tmp := t.TempDir()
+	uploadDir := filepath.Join(tmp, "upload-dir")
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		t.Fatalf("mkdir uploadDir: %v", err)
+	}
+
+	cfgPath := filepath.Join(tmp, "config.json")
+	s3Mock := newMemS3()
+	rec := &eventRecorder{}
+
+	var (
+		factoryMu      sync.Mutex
+		lastFactoryCfg config.Config
+	)
+	a, err := NewHeadlessApp(
+		cfgPath,
+		filepath.Join(tmp, "state.json"),
+		func(cfg config.Config) (r2.RawS3API, error) {
+			factoryMu.Lock()
+			lastFactoryCfg = cfg
+			factoryMu.Unlock()
+			return s3Mock, nil
+		},
+		nil,
+		syncer.EngineOptions{
+			SettleWindow:            25 * time.Millisecond,
+			WatcherTickInterval:     10 * time.Millisecond,
+			InitialHeadPollInterval: 20 * time.Millisecond,
+		},
+		rec.record,
+	)
+	if err != nil {
+		t.Fatalf("NewHeadlessApp: %v", err)
+	}
+	defer a.Shutdown(context.Background())
+
+	savedCfg := config.Config{
+		Role:              config.RoleUploader,
+		SyncDir:           uploadDir,
+		AccountID:         "acct-custom-part",
+		AccessKeyID:       "ak-custom-part",
+		SecretAccessKey:   "sk-custom-part",
+		BucketName:        "relay-bucket",
+		Prefix:            "sync-relay/",
+		UploadConcurrency: 6,
+		PartSizeMB:        24,
+	}
+	if err := a.SaveConfig(savedCfg); err != nil {
+		t.Fatalf("SaveConfig(PartSizeMB=24): %v", err)
+	}
+
+	if got := a.GetConfig().PartSizeMB; got != 24 {
+		t.Fatalf("GetConfig().PartSizeMB = %d, want 24", got)
+	}
+
+	persisted, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if persisted.PartSizeMB != 24 {
+		t.Fatalf("persisted PartSizeMB = %d, want 24", persisted.PartSizeMB)
+	}
+
+	rawEv, ok := rec.last(EventConfigUpdated)
+	if !ok {
+		t.Fatalf("expected %q event after SaveConfig", EventConfigUpdated)
+	}
+	emittedCfg, ok := rawEv.(config.Config)
+	if !ok || emittedCfg.PartSizeMB != 24 {
+		t.Fatalf("emitted %q payload = %#v, want config.Config with PartSizeMB=24", EventConfigUpdated, rawEv)
+	}
+
+	// TestConnection succeeds with unsaved draft PartSizeMB=16 without mutating saved PartSizeMB=24.
+	draftCfg := a.GetConfig()
+	draftCfg.BucketName = "draft-relay-bucket"
+	draftCfg.PartSizeMB = 16
+	draftCfg.UploadConcurrency = 4
+
+	snap, err := a.TestConnection(draftCfg)
+	if err != nil {
+		t.Fatalf("TestConnection(PartSizeMB=16): %v", err)
+	}
+	if snap.SafeStorageBytes != r2.SafeStorageLimitBytes {
+		t.Fatalf("TestConnection SafeStorageBytes = %d, want %d", snap.SafeStorageBytes, r2.SafeStorageLimitBytes)
+	}
+	factoryMu.Lock()
+	gotFactoryCfg := lastFactoryCfg
+	factoryMu.Unlock()
+	if gotFactoryCfg.PartSizeMB != 16 || gotFactoryCfg.UploadConcurrency != 4 {
+		t.Fatalf("TestConnection passed cfg=%+v to RawFactory, want PartSizeMB=16 UploadConcurrency=4", gotFactoryCfg)
+	}
+	if got := a.GetConfig().PartSizeMB; got != 24 {
+		t.Fatalf("TestConnection must not mutate saved PartSizeMB: got %d, want 24", got)
+	}
+
+	// Saving PartSizeMB=5 must drive App.StartUpload to split a 6 MiB file into 5 MiB + 1 MiB multipart parts.
+	savedCfg.PartSizeMB = 5
+	savedCfg.UploadConcurrency = 2
+	if err := a.SaveConfig(savedCfg); err != nil {
+		t.Fatalf("SaveConfig(PartSizeMB=5): %v", err)
+	}
+
+	payload6MiB := bytes.Repeat([]byte("r2sync-6m-part!"), int((6*miB)/15)+1)[:6*miB]
+	if err := os.WriteFile(filepath.Join(uploadDir, "six-mib.bin"), payload6MiB, 0o644); err != nil {
+		t.Fatalf("write six-mib.bin: %v", err)
+	}
+	if err := a.StartUpload([]string{"six-mib.bin"}); err != nil {
+		t.Fatalf("StartUpload(six-mib.bin): %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "uploader waiting_remote for six-mib.bin", func() bool {
+		return a.GetTaskProgress().Phase == syncer.PhaseWaitingRemote
+	})
+
+	remoteKey := "sync-relay/files/six-mib.bin"
+	s3Mock.mu.Lock()
+	putCount := s3Mock.putByKey[remoteKey]
+	mpCount := s3Mock.createMultipartByKey[remoteKey]
+	partSizes := make(map[int32]int64, len(s3Mock.uploadPartSizesByKey[remoteKey]))
+	for k, v := range s3Mock.uploadPartSizesByKey[remoteKey] {
+		partSizes[k] = v
+	}
+	s3Mock.mu.Unlock()
+
+	if putCount != 0 || mpCount != 1 {
+		t.Fatalf("expected multipart upload (put=0, mp=1) for 6 MiB file at PartSizeMB=5, got put=%d mp=%d", putCount, mpCount)
+	}
+	if len(partSizes) != 2 || partSizes[1] != 5*miB || partSizes[2] != 1*miB {
+		t.Fatalf("expected 2 UploadPart calls [5 MiB, 1 MiB], got %+v", partSizes)
 	}
 }

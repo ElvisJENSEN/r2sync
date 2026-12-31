@@ -95,8 +95,8 @@ func normalizeOptions(opts EngineOptions) EngineOptions {
 	if opts.HeadPollBackoffAfter <= 0 {
 		opts.HeadPollBackoffAfter = defaultHeadPollBackoffAfter
 	}
-	if opts.PartSize <= 0 {
-		opts.PartSize = r2.PartSizeBytes
+	if opts.PartSize < 0 {
+		opts.PartSize = 0
 	}
 	if opts.SegmentSize <= 0 {
 		opts.SegmentSize = r2.DefaultRelaySegmentBytes
@@ -1872,7 +1872,7 @@ func (e *Engine) buildClients(cfg config.Config) (r2.RawS3API, *r2.TransferManag
 	raw := e.cachedRaw
 	cachedKey := e.cachedRawKey
 	factory := e.rawFactory
-	partSize := e.opts.PartSize
+	overridePartSize := e.opts.PartSize
 	store := e.store
 	analytics := e.analytics
 	e.mu.Unlock()
@@ -1894,13 +1894,24 @@ func (e *Engine) buildClients(cfg config.Config) (r2.RawS3API, *r2.TransferManag
 		raw = created
 	}
 
-	tm := r2.NewTransferManagerWithConcurrency(raw, partSize, norm.UploadConcurrency, func(classA, classB int64) {
+	onOps := func(classA, classB int64) {
 		if store != nil && (classA > 0 || classB > 0) {
 			utcMonth := time.Now().UTC().Format("2006-01")
 			_, _ = store.AddOps(utcMonth, classA, classB)
 		}
-	})
-	qg := r2.NewQuotaGuard(raw, tm, analytics, store, partSize)
+	}
+
+	var (
+		tm *r2.TransferManager
+		qg *r2.QuotaGuard
+	)
+	if overridePartSize > 0 {
+		tm = r2.NewTransferManagerWithConcurrency(raw, overridePartSize, norm.UploadConcurrency, onOps)
+		qg = r2.NewQuotaGuard(raw, tm, analytics, store, overridePartSize)
+	} else {
+		tm = r2.NewTransferManagerForConfig(raw, norm.PartSizeMB, norm.UploadConcurrency, onOps)
+		qg = r2.NewQuotaGuard(raw, tm, analytics, store, 0)
+	}
 	return raw, tm, qg, nil
 }
 

@@ -447,13 +447,13 @@ func (a *App) TestConnection(cfg config.Config) (r2.QuotaSnapshot, error) {
 		return r2.QuotaSnapshot{}, err
 	}
 
-	tm := r2.NewTransferManager(raw, r2.PartSizeBytes, func(classA, classB int64) {
+	tm := r2.NewTransferManagerForConfig(raw, norm.PartSizeMB, norm.UploadConcurrency, func(classA, classB int64) {
 		if a.store != nil && (classA > 0 || classB > 0) {
 			utcMonth := time.Now().UTC().Format("2006-01")
 			_, _ = a.store.AddOps(utcMonth, classA, classB)
 		}
 	})
-	qg := r2.NewQuotaGuard(raw, tm, a.analytics, a.store, r2.PartSizeBytes)
+	qg := r2.NewQuotaGuard(raw, tm, a.analytics, a.store, 0)
 
 	snap, err := qg.InspectQuota(a.baseContext(), norm, false)
 	if err != nil {

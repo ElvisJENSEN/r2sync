@@ -2141,3 +2141,292 @@ func TestDownloaderIntermediateSegmentProgressReportsPartialBytes(t *testing.T) 
 	}
 }
 
+type recordedRangeCall struct {
+	offset int64
+	length int64
+}
+
+type customPartSpyS3 struct {
+	*testFakeS3
+
+	mu             sync.Mutex
+	uploadPartLens map[string]map[int32]int64
+	getRanges      map[string][]recordedRangeCall
+	rangeHook      func(ctx context.Context, key string, offset, length int64) error
+}
+
+func newCustomPartSpyS3() *customPartSpyS3 {
+	return &customPartSpyS3{
+		testFakeS3:     newTestFakeS3(),
+		uploadPartLens: make(map[string]map[int32]int64),
+		getRanges:      make(map[string][]recordedRangeCall),
+	}
+}
+
+func (s *customPartSpyS3) UploadPart(ctx context.Context, key, uploadID string, partNumber int32, body io.Reader, size int64) (string, error) {
+	etag, err := s.testFakeS3.UploadPart(ctx, key, uploadID, partNumber, body, size)
+	if err == nil {
+		s.mu.Lock()
+		if s.uploadPartLens[key] == nil {
+			s.uploadPartLens[key] = make(map[int32]int64)
+		}
+		s.uploadPartLens[key][partNumber] = size
+		s.mu.Unlock()
+	}
+	return etag, err
+}
+
+func (s *customPartSpyS3) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	s.mu.Lock()
+	if strings.HasPrefix(key, "sync-relay/files/") {
+		s.getRanges[key] = append(s.getRanges[key], recordedRangeCall{offset: offset, length: length})
+	}
+	hook := s.rangeHook
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(ctx, key, offset, length); err != nil {
+			return nil, err
+		}
+	}
+	return s.testFakeS3.GetRange(ctx, key, offset, length)
+}
+
+func (s *customPartSpyS3) partSizesForKey(key string) map[int32]int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int32]int64, len(s.uploadPartLens[key]))
+	for k, v := range s.uploadPartLens[key] {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *customPartSpyS3) resetRecordedRanges(key string) {
+	s.mu.Lock()
+	delete(s.getRanges, key)
+	s.mu.Unlock()
+}
+
+func (s *customPartSpyS3) recordedRangesForKey(key string) []recordedRangeCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]recordedRangeCall(nil), s.getRanges[key]...)
+}
+
+func (s *customPartSpyS3) setRangeHook(fn func(ctx context.Context, key string, offset, length int64) error) {
+	s.mu.Lock()
+	s.rangeHook = fn
+	s.mu.Unlock()
+}
+
+func TestEngineCustomPartSizeUploadDownloadAndResumeAfterChange(t *testing.T) {
+	const miB = int64(1024 * 1024)
+
+	baseDir := t.TempDir()
+	upDir := filepath.Join(baseDir, "up")
+	downDir := filepath.Join(baseDir, "down")
+	if err := os.MkdirAll(upDir, 0o755); err != nil {
+		t.Fatalf("mkdir upDir: %v", err)
+	}
+	if err := os.MkdirAll(downDir, 0o755); err != nil {
+		t.Fatalf("mkdir downDir: %v", err)
+	}
+
+	upStore, err := state.NewStore(filepath.Join(baseDir, "up-state.json"))
+	if err != nil {
+		t.Fatalf("new upStore: %v", err)
+	}
+	downStore, err := state.NewStore(filepath.Join(baseDir, "down-state.json"))
+	if err != nil {
+		t.Fatalf("new downStore: %v", err)
+	}
+
+	spyS3 := newCustomPartSpyS3()
+	factory := func(config.Config) (r2.RawS3API, error) { return spyS3, nil }
+
+	payload12MiB := makePatternBytes(int(12 * miB))
+	sum12MiB := sha256.Sum256(payload12MiB)
+	wantSHA := hex.EncodeToString(sum12MiB[:])
+
+	if err := os.WriteFile(filepath.Join(upDir, "custom12m.bin"), payload12MiB, 0o644); err != nil {
+		t.Fatalf("write custom12m.bin: %v", err)
+	}
+
+	// Leave EngineOptions.PartSize == 0 so cfg.PartSizeMB drives chunking.
+	opts := EngineOptions{
+		SettleWindow:             80 * time.Millisecond,
+		InitialHeadPollInterval:  30 * time.Millisecond,
+		ExtendedHeadPollInterval: 90 * time.Millisecond,
+		HeadPollBackoffAfter:     5 * time.Second,
+	}
+
+	upCfg := makeTestConfig(config.RoleUploader, upDir, false, false)
+	upCfg.PartSizeMB = 5
+	upCfg.UploadConcurrency = 2
+
+	uploader := NewEngineWithOptions(
+		filepath.Join(baseDir, "up-cfg.json"),
+		upCfg,
+		upStore,
+		factory,
+		nil,
+		EngineCallbacks{},
+		opts,
+	)
+	defer func() { _ = uploader.Close() }()
+
+	remoteKey1 := "sync-relay/files/custom12m.bin"
+	if err := uploader.EnqueueUploads([]string{"custom12m.bin"}); err != nil {
+		t.Fatalf("EnqueueUploads(custom12m.bin): %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "custom12m.bin uploaded and waiting_remote", func() bool {
+		return spyS3.hasObject(remoteKey1) && uploader.CurrentProgress().Phase == PhaseWaitingRemote
+	})
+
+	spyS3.testFakeS3.mu.Lock()
+	putSingleCount := spyS3.putByKey[remoteKey1]
+	createMPCount := spyS3.createMultipartByKey[remoteKey1]
+	spyS3.testFakeS3.mu.Unlock()
+
+	if putSingleCount != 0 {
+		t.Fatalf("expected 0 PutSingle calls for 12 MiB file with PartSizeMB=5, got %d", putSingleCount)
+	}
+	if createMPCount != 1 {
+		t.Fatalf("expected 1 CreateMultipart call for 12 MiB file with PartSizeMB=5, got %d", createMPCount)
+	}
+	parts := spyS3.partSizesForKey(remoteKey1)
+	if len(parts) != 3 || parts[1] != 5*miB || parts[2] != 5*miB || parts[3] != 2*miB {
+		t.Fatalf("expected 3 UploadPart calls [5 MiB, 5 MiB, 2 MiB], got %+v", parts)
+	}
+
+	// Start downloader with PartSizeMB=5 and inject an error on the 2nd GetRange (offset == 5 MiB).
+	downCfg := makeTestConfig(config.RoleDownloader, downDir, false, false)
+	downCfg.PartSizeMB = 5
+
+	downloader := NewEngineWithOptions(
+		filepath.Join(baseDir, "down-cfg.json"),
+		downCfg,
+		downStore,
+		factory,
+		nil,
+		EngineCallbacks{},
+		opts,
+	)
+	defer func() { _ = downloader.Close() }()
+
+	spyS3.setRangeHook(func(_ context.Context, key string, offset, _ int64) error {
+		if key == remoteKey1 && offset == 5*miB {
+			return fmt.Errorf("injected range failure at 5 MiB")
+		}
+		return nil
+	})
+
+	if err := downloader.TriggerDownloadCheck(context.Background()); err == nil {
+		t.Fatalf("expected TriggerDownloadCheck to fail on injected 2nd GetRange error")
+	}
+
+	partFile1 := filepath.Join(downDir, "custom12m.bin.r2sync.part")
+	partStat1, err := os.Stat(partFile1)
+	if err != nil {
+		t.Fatalf("expected .r2sync.part to remain after interrupted download: %v", err)
+	}
+	if partStat1.Size() != 5*miB {
+		t.Fatalf("expected 5 MiB in .r2sync.part after 2nd chunk failure, got %d B", partStat1.Size())
+	}
+	if !spyS3.hasObject(remoteKey1) {
+		t.Fatalf("expected R2 object %q to remain after failed download", remoteKey1)
+	}
+
+	// Change PartSizeMB from 5 -> 8 on downloader; (5 MiB / 8 MiB) * 8 MiB == 0 re-aligns to offset 0.
+	spyS3.setRangeHook(nil)
+	spyS3.resetRecordedRanges(remoteKey1)
+
+	downCfg.PartSizeMB = 8
+	if err := downloader.UpdateConfig(downCfg); err != nil {
+		t.Fatalf("downloader.UpdateConfig(PartSizeMB=8): %v", err)
+	}
+
+	if err := downloader.TriggerDownloadCheck(context.Background()); err != nil {
+		t.Fatalf("TriggerDownloadCheck after PartSizeMB=5->8 change: %v", err)
+	}
+
+	resumedRanges1 := spyS3.recordedRangesForKey(remoteKey1)
+	if len(resumedRanges1) != 2 ||
+		resumedRanges1[0] != (recordedRangeCall{offset: 0, length: 8 * miB}) ||
+		resumedRanges1[1] != (recordedRangeCall{offset: 8 * miB, length: 4 * miB}) {
+		t.Fatalf("expected re-aligned 8 MiB GetRange calls [{0, 8 MiB}, {8 MiB, 4 MiB}], got %+v", resumedRanges1)
+	}
+
+	gotBytes1, err := os.ReadFile(filepath.Join(downDir, "custom12m.bin"))
+	if err != nil {
+		t.Fatalf("read downloaded custom12m.bin: %v", err)
+	}
+	if !bytes.Equal(gotBytes1, payload12MiB) {
+		t.Fatalf("downloaded custom12m.bin content mismatch (len=%d, want %d)", len(gotBytes1), len(payload12MiB))
+	}
+	if spyS3.hasObject(remoteKey1) {
+		t.Fatalf("expected R2 object %q deleted after verified download", remoteKey1)
+	}
+
+	waitForCondition(t, 3*time.Second, "uploader marks custom12m.bin synced", func() bool {
+		rec, ok := upStore.GetFile(upDir, "custom12m.bin")
+		return ok && rec.Status == state.StatusSynced && !uploader.CurrentProgress().Active
+	})
+
+	// Also verify shrinking PartSizeMB (7 MiB -> 5 MiB) mid-download truncates tail cleanly to 5 MiB boundary.
+	remoteKey2 := "sync-relay/files/shrink12m.bin"
+	spyS3.seedRelayFile(remoteKey2, payload12MiB, time.Now().Unix())
+
+	downCfg.PartSizeMB = 7
+	if err := downloader.UpdateConfig(downCfg); err != nil {
+		t.Fatalf("downloader.UpdateConfig(PartSizeMB=7): %v", err)
+	}
+	spyS3.setRangeHook(func(_ context.Context, key string, offset, _ int64) error {
+		if key == remoteKey2 && offset == 7*miB {
+			return fmt.Errorf("injected range failure at 7 MiB")
+		}
+		return nil
+	})
+	if err := downloader.TriggerDownloadCheck(context.Background()); err == nil {
+		t.Fatalf("expected TriggerDownloadCheck to fail on injected 7 MiB GetRange error")
+	}
+
+	partFile2 := filepath.Join(downDir, "shrink12m.bin.r2sync.part")
+	partStat2, err := os.Stat(partFile2)
+	if err != nil || partStat2.Size() != 7*miB {
+		t.Fatalf("expected 7 MiB in shrink12m.bin.r2sync.part, got stat=%v err=%v", partStat2, err)
+	}
+
+	spyS3.setRangeHook(nil)
+	spyS3.resetRecordedRanges(remoteKey2)
+	downCfg.PartSizeMB = 5
+	if err := downloader.UpdateConfig(downCfg); err != nil {
+		t.Fatalf("downloader.UpdateConfig(PartSizeMB=5): %v", err)
+	}
+	if err := downloader.TriggerDownloadCheck(context.Background()); err != nil {
+		t.Fatalf("TriggerDownloadCheck after PartSizeMB=7->5 change: %v", err)
+	}
+
+	resumedRanges2 := spyS3.recordedRangesForKey(remoteKey2)
+	if len(resumedRanges2) != 2 ||
+		resumedRanges2[0] != (recordedRangeCall{offset: 5 * miB, length: 5 * miB}) ||
+		resumedRanges2[1] != (recordedRangeCall{offset: 10 * miB, length: 2 * miB}) {
+		t.Fatalf("expected re-aligned 5 MiB GetRange calls [{5 MiB, 5 MiB}, {10 MiB, 2 MiB}], got %+v", resumedRanges2)
+	}
+
+	gotBytes2, err := os.ReadFile(filepath.Join(downDir, "shrink12m.bin"))
+	if err != nil || !bytes.Equal(gotBytes2, payload12MiB) {
+		t.Fatalf("downloaded shrink12m.bin mismatch: err=%v len=%d", err, len(gotBytes2))
+	}
+	if spyS3.hasObject(remoteKey2) {
+		t.Fatalf("expected R2 object %q deleted after verified download", remoteKey2)
+	}
+
+	history := downStore.ListDownloadHistory(10)
+	if len(history) != 2 || history[0].SHA256 != wantSHA || history[1].SHA256 != wantSHA {
+		t.Fatalf("expected 2 verified download history records with sha256=%s, got %+v", wantSHA, history)
+	}
+}
+
