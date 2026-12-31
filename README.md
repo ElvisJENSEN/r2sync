@@ -174,23 +174,24 @@ VERSION=v1.1.1 bash scripts/build.sh
   - `build/bin/r2sync.app`（内部可执行文件 `build/bin/r2sync.app/Contents/MacOS/r2sync`，默认 `darwin/arm64`，可通过 `MACOS_PLATFORM=darwin/amd64` 或 `MACOS_PLATFORM=darwin/universal` 切换）
   - `build/bin/r2sync.exe`（`PE32+ executable (GUI) x86-64`，启用 `-H windowsgui` 无黑框控制台窗口、内置高分屏 Per-Monitor DPI v2 Manifest 与 WebView2 自动引导支持）
 - **标准 Release 发布资产（`build/release/`）**：
-  - `build/release/r2sync-darwin-arm64.zip`（根目录直接包含 `r2sync.app/`，保留 `0755` 执行权限）
-  - `build/release/r2sync-windows-amd64.exe`
+  - `build/release/r2sync-darwin-arm64.zip`（macOS Apple Silicon，根目录直接包含 `r2sync.app/`，保留 `0755` 执行权限）
+  - `build/release/r2sync-darwin-amd64.zip`（macOS Intel，根目录直接包含 `r2sync.app/`，保留 `0755` 执行权限）
+  - `build/release/r2sync-windows-amd64.exe`（Windows 10 / 11 64 位单文件 GUI 程序）
   - `build/release/checksums.txt`（标准 `shasum -a 256` / `sha256sum` 格式，仅含纯文件名供客户端自动更新强校验）
 
-### 4. GitHub Actions 自动发版流程（`ElvisJENSEN/r2sync`）
+### 4. 本地一键编译并发布新版本到 GitHub Releases（`ElvisJENSEN/r2sync`）
 
-仓库内置 `.github/workflows/release.yml` 自动发版工作流，支持推送版本 Tag 触发发布或通过 `workflow_dispatch` 手动触发构建验证（手动触发不会创建 GitHub Release）：
+为避免云端 GitHub Actions macOS 节点排队与冷编译耗时，项目采用**本地高速交叉编译 + 断点幂等上传发布**流程（由 `scripts/release.sh` 一键完成）：
 
 ```bash
-git tag v1.1.0
-git push origin v1.1.0
+bash scripts/release.sh v1.1.0
+# 例如后续发布新版本：
+bash scripts/release.sh v1.2.0
 ```
 
-推送 `v*` Tag 后，GitHub Actions 将在 `macos-latest` 上自动执行：
+执行 `bash scripts/release.sh v1.x.x` 将在本机自动依次完成：
 
-1. 安装 Go `1.25`、Node `22`、`pnpm` 与 Wails CLI `v2.11.0`；
-2. 运行前端单元测试（`pnpm --dir frontend test --run`）与 Go 竞态测试（`go test -count=1 -race ./...`）；
-3. 注入 Tag 版本号构建并打包 `r2sync-darwin-arm64.zip`、`r2sync-darwin-amd64.zip`、`r2sync-windows-amd64.exe`；
-4. 在 `build/release/` 下生成并校验 `checksums.txt`；
-5. 通过 `softprops/action-gh-release@v2` 将上述 4 个资产自动发布至 `ElvisJENSEN/r2sync` GitHub Releases，供双端客户端自动检测与安全升级。
+1. 调用 `VERSION=v1.x.x bash scripts/build.sh` 运行前后端全量测试，并在本机约 30 秒内交叉编译打包 `r2sync-darwin-arm64.zip`、`r2sync-darwin-amd64.zip`、`r2sync-windows-amd64.exe` 与 `checksums.txt`；
+2. 自动推送当前分支与 `v1.x.x` Git 标签至 `ElvisJENSEN/r2sync`；
+3. 先在 GitHub Releases 创建 **Draft（草稿）** 版本并逐个上传资产（内置已上传文件大小与 SHA-256 比对跳过机制，跨境网络偶发中断重跑命令即可断点续传未完成的单个安装包）；
+4. 全部 4 个资产上传核验齐全后自动切换为正式版（`--draft=false`）对外生效，避免双端客户端在上传中途读到不完整的 Release。
