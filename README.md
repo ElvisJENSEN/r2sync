@@ -1,6 +1,6 @@
 # R2 跨国文件中转同步 (r2sync)
 
-基于 **Cloudflare R2 永久免费额度** 构建的轻量级桌面文件中转同步工具（支持 **macOS** 与 **Windows 10 / 11**）。采用紧凑单窗口设计（`500 × 640`），专为跨国、跨地大文件点对点安全接力传输打造：**单文件端到端接力上传、64 MiB 分片与断点续传、全文件 SHA-256 校验、接收后自动删除云端对象、超免费额度硬拦截零账单风险**。
+基于 **Cloudflare R2 永久免费额度** 构建的轻量级桌面文件中转同步工具（支持 **macOS** 与 **Windows 10 / 11**）。采用紧凑单窗口设计（`500 × 640`），专为跨国、跨地大文件点对点安全接力传输打造：**单文件端到端接力上传、超 9.50 GB 大文件 8.00 GB 流式分段接力与原位拼接、1~16 线程独立 TCP 多连接并发上传、全文件 SHA-256 校验、接收后自动删除云端对象、版本展示与 GitHub Releases 自动更新、超免费额度硬拦截零账单风险**。
 
 ---
 
@@ -20,24 +20,39 @@ Cloudflare R2 标准存储（`STANDARD`）提供每月永久免费额度。本�
 - **风险弹窗与自动熔断**：一旦预检发现操作可能触碰任一红线，工具立即弹出红色风险拦截弹窗拒绝执行，并**自动关闭“新文件自动上传”与“自动轮询接收”开关**，防止后台继续消耗请求次数。
 - **幽灵分片自动清理**：预检时自动扫描并清理桶内超过 2 小时未完成的残留分片上传（`AbortMultipartUpload`），防止异常中断的隐藏分片白占免费存储额度。
 
-### 2. 64 MiB 流式分片与断点续传
+### 2. 自适应流式分片、多连接并发上传（1 ~ 16 线程）与断点续传
 
-- **低内存大文件上传**：文件 `<= 64 MiB` 时单次 `PutObject` 直传；`> 64 MiB` 时按 **`64 MiB`（`67,108,864` B）** 切分，最多 3 并发流式 `UploadPart` 上传（内存占用恒定），中途失败或手动取消立即调用 `AbortMultipartUpload` 释放云端分片。
+- **可配置单文件并发上传线程数**：在 **设置** 弹窗中可按本地上行带宽选择 **`1 ~ 16` 线程**（默认推荐 **`8` 线程**，升级自 v1.0 的旧 `config.json` 会自动平滑填入默认值 `8`）。
+- **独立 HTTP/1.1 多 TCP 连接池**：底层 S3 传输层显式禁用 HTTP/2 单连接多路复用（`ForceAttemptHTTP2 = false` 且 `TLSNextProto` 为非 nil 空 map），按并发数扩展独立 TCP 连接池，减少高延迟、偶发丢包国际链路上的队头阻塞。
+- **16 ~ 64 MiB 自适应分片上传**：按文件大小与并发线程数在 `16 MiB ~ 64 MiB` 区间内同源计算有效分片大小（`EffectiveUploadPartSize`，确保 `TransferManager` 与 `QuotaGuard` 请求数估算完全一致）：体积 `<=` 有效分片大小时单次 `PutObject` 直传；超出时通过多连接并发流式 `UploadPart` 上传，中途失败或手动取消立即调用 `AbortMultipartUpload` 释放云端分片。
 - **64 MiB Range 断点续传下载**：下载端按 `64 MiB` HTTP `Range` 分块顺序写入临时文件 `<文件名>.r2sync.part`，并在 `<文件名>.r2sync.part.meta` 中绑定远端对象的目标 `SHA-256` 与总字节数。网络闪断或重启应用后可从已落盘字节处无缝续传；若上传端重新发送了同名但内容不同的新文件，下载端会自动识别哈希变化并丢弃旧残片从 0 重下。
 
-### 3. 单文件端到端接力模式（下载校验后即焚）
+### 3. 单文件端到端接力模式与超 9.50 GB 大文件分段接力
 
-为确保超大文件（甚至总体积超过 10 GB 的一批文件）在不超过 R2 免费容量的前提下顺畅中转，工具采用**单文件接力状态机**：
+为确保超大文件（包括超过 `9.50 GB` 的单个文件或总体积超过 `10 GB` 的一批文件）在不突破 R2 免费容量的前提下顺畅中转，工具采用**单文件接力状态机**：
 
-1. **同一时刻只传 1 个文件**：上传端从勾选队列中取出第 1 个文件计算 SHA-256 并上传至 R2。
-2. **等待异地接收**：上传完成后不会立即上传第 2 个文件，而是进入 `等待异地接收` 阶段（前 10 分钟每 15 秒轮询一次 `HeadObject`，10 分钟后降频为每 60 秒一次，极省 B 类额度）。在此期间若重启上传端应用，启动队列时会自动识别云端待接收对象并直接恢复等待，绝不重复上传。
+1. **同一时刻只传 1 个文件（且最多驻留 1 个分段）**：`<= 8.00 GB` 的常规文件沿用单对象 Key 直接接力；上传端从勾选队列取出第 1 个文件计算 SHA-256 并上传至 R2。
+2. **等待异地接收**：上传完成后进入 `等待异地接收` 阶段（前 10 分钟每 15 秒轮询一次 `HeadObject`，10 分钟后降频为每 60 秒一次，极省 B 类额度）。在此期间若重启上传端应用，启动队列时会自动识别云端待接收对象并直接恢复等待，绝不重复上传。
 3. **SHA-256 强校验与阅后即焚**：异地下载端拉取完毕后，对本地 `.r2sync.part` 执行全文件 SHA-256 校验；校验完全一致后原子重命名为正式文件（若校验失败则保留本地原文件完好且不删云端对象），随后**自动调用 `DeleteObject` 删除 R2 上的中转对象**。
-4. **自动接力下一文件**：上传端轮询检测到 R2 对象返回 `404`（已被下载端安全取走并清理），立即将该文件标记为 `已同步`，并自动启动队列中的下一个文件。
+4. **自动接力下一段 / 下一文件**：上传端轮询检测到 R2 对象返回 `404`（已被下载端安全取走并清理），自动推进下一分段或将该文件标记为 `已同步` 并启动队列中的下一个文件。
+
+#### 超 9.50 GB 大文件自动 8.00 GB 分段接力机制
+
+- **流式切片，零双倍本地磁盘占用**：当单文件体积超过 `8.00 GB`（`8,000,000,000` B，默认分段上限）时，上传端自动按 `8.00 GB` 切分为 `分段 1/N .. N/N`（对象名带 `.r2seg.<idx>_of_<total>` 后缀，扫描器会自动忽略该临时名），直接通过 `io.NewSectionReader` 原位读取源文件区间上传，**绝不在本地生成切片临时文件**。
+- **全剩余分段请求额度前置预检**：第 `k` 段上传前，存储容量按当前单段大小校验 `<= 9.50 GB`，同时会累加第 `k..N` **全部剩余分段**的上传、预检、下载与轮询 A/B 类请求消耗；若累计值将突破 95% 月度上限，在第 1 段启动前即触发拦截弹窗，避免传到中途耗尽额度。
+- **下载端单临时文件偏移直写拼接**：下载端按每段全局偏移 `segOffset` 直接写入同一个 `<文件名>.r2sync.part`，**不落盘多个分段文件、不做二次复制合并**。若第 `k` 段校验失败，仅将 `.r2sync.part` 截断回 `segOffset`（保留已校验的前序分段且不删 R2 对象）；若已完成校验写入 `.meta` 但在 `DeleteObject` 前中断，重试时会核对本地对应区间哈希后直接幂等删除云端对象。全部 `N` 段收齐并通过整文件 SHA-256 校验后原子重命名为正式文件。
+- **跨重启续传与源文件变更保护**：处于 `waiting_remote` 的多段文件重启后会自动继续推进后续分段（不会因第 1 段消失就误标为 `已同步`）；续传下一段前若检测到本地源文件大小或修改时间已发生变化，立即报错终止以防拼出损坏文件。
 
 ### 4. 绝不主动二次同步 + 支持手动二次同步
 
 - **默认防重传保护**：任何已记录为 `已同步`（即使后续本地文件被修改、状态显示为 `本地有更新`）或 `等待异地接收` 的文件，在目录扫描与文件夹自动监听时**默认不勾选、绝不自动二次上传**，彻底避免循环同步耗尽额度。
 - **手动二次同步**：当确实需要重传某个文件或同步修改后的同名新版本时，只需在上传端列表中**手动勾选该文件**并点击右下角 **开始上传**，即可安全发起二次同步。
+
+### 5. 版本号显示与 GitHub Releases 自动更新
+
+- **全界面版本标识**：主窗口顶栏与设置弹窗实时展示编译期注入的当前版本号（如 `v1.1.0`），并在上传进度与队列中展示 `分段 k/N` 与 `N 线程` 状态标签。
+- **GitHub Releases 自动检测与强校验下载**：默认绑定公开仓库 `ElvisJENSEN/r2sync`（可在 **设置** 中切换 **自动更新** 开关、修改仓库路径或点击手动立即检查；从 v1.0 升级的旧配置默认开启 `autoUpdate = true`，用户显式关闭保存为 `false` 后重启仍会保持 `false`）。发现新版本后自动匹配当前平台资产（`r2sync-darwin-arm64.zip`、`r2sync-darwin-amd64.zip`、`r2sync-windows-amd64.exe`），并通过 Release 的 `checksums.txt`（或 Asset `digest`）执行 **SHA-256 强校验**；缺失摘要或哈希不匹配一律拒绝替换。
+- **任务空闲门禁与 `.old` 回滚自替换**：同步引擎处于传输或等待接收态时，下载校验完成的更新包会挂起在 `waiting_idle` 状态，绝不中断当前任务；待任务完全空闲后，自动将原 macOS `.app` 或 Windows 10 `.exe` 备份为 `.old` 并执行原子替换与自动重启（写入失败时自动从 `.old` 回滚恢复）。
 
 ---
 
@@ -87,7 +102,7 @@ Cloudflare R2 标准存储（`STANDARD`）提供每月永久免费额度。本�
 1. 启动 `r2sync`，点击右上角 **设置**：
    - **当前端角色**：选择 **上传端（发送至 R2）**。
    - **本地同步目录**：点击 **浏览** 选择需要发送文件的本地文件夹（支持子目录结构，Windows `\` 路径会自动标准化为 `/` 对象键）。
-   - 填入 **Account ID**、**Bucket Name**、**R2 Access Key ID**、**R2 Secret Access Key**、**中转对象前缀**（默认 `sync-relay/`）与 **Cloudflare API Token**。
+   - 填入 **Account ID**、**Bucket Name**、**R2 Access Key ID**、**R2 Secret Access Key**、**中转对象前缀**（默认 `sync-relay/`）与 **Cloudflare API Token**，按需调整 **单文件上传并发线程数**（`1 ~ 16`，默认 `8`）及 **自动更新** 仓库（默认 `ElvisJENSEN/r2sync`）。
 2. 点击左下角 **测试连接并查额度**，确认提示“连接正常！当前免费额度占用：…”后，点击 **保存设置**。
 3. **手动选择上传**：
    - 主界面会自动扫描同步目录，所有从未同步过的 `待上传` 文件默认自动勾选；`已同步`、`本地有更新`、`写入中...` 与 `等待异地接收` 文件默认不勾选。
@@ -145,13 +160,37 @@ wails dev
 
 ### 3. 一键跨平台测试与生产打包（macOS + Windows 10）
 
-执行仓库内置的跨平台构建脚本，将依次运行前端测试、Go 竞态单元测试，并打包 **macOS (`.app`)** 与 **Windows 10 (`windows/amd64` GUI `.exe`)** 双端生产产物：
+执行仓库内置的跨平台构建脚本，将依次运行前端测试、Vite 生产构建、Go 竞态单元测试，通过 `-ldflags "-X syncfiles/internal/version.Version=${APP_VERSION}"` 注入版本号（优先取 `VERSION` 环境变量，其次当前精确 Git Tag，默认 `v1.1.0`），并生成标准化发布产物与 `checksums.txt`：
 
 ```bash
 bash scripts/build.sh
+# 指定自定义版本号打包示例：
+VERSION=v1.1.1 bash scripts/build.sh
 ```
 
-打包完成后，双端产物同时输出在 `build/bin/` 目录下：
+打包完成后，产物分别输出在 `build/bin/` 与 `build/release/` 目录下：
 
-- **macOS 应用包**：`build/bin/r2sync.app`（内部可执行文件 `build/bin/r2sync.app/Contents/MacOS/r2sync`，默认 `darwin/arm64`，可通过 `MACOS_PLATFORM=darwin/universal bash scripts/build.sh` 构建通用二进制）
-- **Windows 10 桌面端**：`build/bin/r2sync.exe`（`PE32+ executable (GUI) x86-64`，启用 `-H windowsgui` 无黑框控制台窗口、内置高分屏 Per-Monitor DPI v2 Manifest 与 WebView2 自动引导支持）
+- **原生构建产物（`build/bin/`）**：
+  - `build/bin/r2sync.app`（内部可执行文件 `build/bin/r2sync.app/Contents/MacOS/r2sync`，默认 `darwin/arm64`，可通过 `MACOS_PLATFORM=darwin/amd64` 或 `MACOS_PLATFORM=darwin/universal` 切换）
+  - `build/bin/r2sync.exe`（`PE32+ executable (GUI) x86-64`，启用 `-H windowsgui` 无黑框控制台窗口、内置高分屏 Per-Monitor DPI v2 Manifest 与 WebView2 自动引导支持）
+- **标准 Release 发布资产（`build/release/`）**：
+  - `build/release/r2sync-darwin-arm64.zip`（根目录直接包含 `r2sync.app/`，保留 `0755` 执行权限）
+  - `build/release/r2sync-windows-amd64.exe`
+  - `build/release/checksums.txt`（标准 `shasum -a 256` / `sha256sum` 格式，仅含纯文件名供客户端自动更新强校验）
+
+### 4. GitHub Actions 自动发版流程（`ElvisJENSEN/r2sync`）
+
+仓库内置 `.github/workflows/release.yml` 自动发版工作流，支持推送版本 Tag 触发发布或通过 `workflow_dispatch` 手动触发构建验证（手动触发不会创建 GitHub Release）：
+
+```bash
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+推送 `v*` Tag 后，GitHub Actions 将在 `macos-latest` 上自动执行：
+
+1. 安装 Go `1.25`、Node `22`、`pnpm` 与 Wails CLI `v2.11.0`；
+2. 运行前端单元测试（`pnpm --dir frontend test --run`）与 Go 竞态测试（`go test -count=1 -race ./...`）；
+3. 注入 Tag 版本号构建并打包 `r2sync-darwin-arm64.zip`、`r2sync-darwin-amd64.zip`、`r2sync-windows-amd64.exe`；
+4. 在 `build/release/` 下生成并校验 `checksums.txt`；
+5. 通过 `softprops/action-gh-release@v2` 将上述 4 个资产自动发布至 `ElvisJENSEN/r2sync` GitHub Releases，供双端客户端自动检测与安全升级。

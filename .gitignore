@@ -8,6 +8,7 @@ frontend/wailsjs/
 
 # Wails / Go build outputs
 build/bin/
+build/release/
 *.syso
 *.exe
 *.test

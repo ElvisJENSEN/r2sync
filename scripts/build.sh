@@ -67,9 +67,26 @@ resolve_wails() {
 WAILS_BIN="$(resolve_wails)"
 MACOS_PLATFORM="${MACOS_PLATFORM:-darwin/arm64}"
 WINDOWS_PLATFORM="${WINDOWS_PLATFORM:-windows/amd64}"
+if [[ -n "${VERSION:-}" ]]; then
+  APP_VERSION="${VERSION}"
+else
+  APP_VERSION="$(git describe --tags --exact-match 2>/dev/null || echo v1.1.0)"
+fi
+LDFLAGS="-X syncfiles/internal/version.Version=${APP_VERSION}"
+
+MAC_OS="${MACOS_PLATFORM%/*}"
+MAC_ARCH="${MACOS_PLATFORM#*/}"
+WIN_OS="${WINDOWS_PLATFORM%/*}"
+WIN_ARCH="${WINDOWS_PLATFORM#*/}"
+RELEASE_DIR="build/release"
+MAC_ZIP_NAME="r2sync-${MAC_OS}-${MAC_ARCH}.zip"
+WIN_ASSET_NAME="r2sync-${WIN_OS}-${WIN_ARCH}.exe"
+MAC_ZIP="${RELEASE_DIR}/${MAC_ZIP_NAME}"
+WIN_ASSET="${RELEASE_DIR}/${WIN_ASSET_NAME}"
 
 echo "    Using Go:         $(go version)"
 echo "    Using Wails CLI:  ${WAILS_BIN} ($("${WAILS_BIN}" version | head -n 1))"
+echo "    App Version:      ${APP_VERSION}"
 echo "    GOCACHE:          $(go env GOCACHE)"
 echo "    GOMODCACHE:       $(go env GOMODCACHE)"
 
@@ -86,13 +103,13 @@ elif [[ ! -f "frontend/package.json.md5" ]]; then
   fi
 fi
 
-echo "==> [1/5] Running frontend unit tests (Vitest)"
+echo "==> [1/6] Running frontend unit tests (Vitest)"
 pnpm --dir frontend test --run
 
-echo "==> [2/5] Building production frontend bundle (TypeScript + Vite)"
+echo "==> [2/6] Building production frontend bundle (TypeScript + Vite)"
 pnpm --dir frontend build
 
-echo "==> [3/5] Running Go backend unit & race tests"
+echo "==> [3/6] Running Go backend unit & race tests"
 go test -count=1 -race ./...
 
 # Isolate HOME for Wails binding generation so executing the temporary wailsbindings binary
@@ -104,13 +121,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [4/5] Building macOS desktop bundle (${MACOS_PLATFORM})"
-HOME="${BUILD_HOME}" "${WAILS_BIN}" build -clean -s -m -nosyncgomod -trimpath -platform "${MACOS_PLATFORM}"
+echo "==> [4/6] Building macOS desktop bundle (${MACOS_PLATFORM}, version ${APP_VERSION})"
+HOME="${BUILD_HOME}" "${WAILS_BIN}" build -clean -s -m -nosyncgomod -trimpath -ldflags "${LDFLAGS}" -platform "${MACOS_PLATFORM}"
 
-echo "==> [5/5] Building Windows 10 GUI desktop executable (${WINDOWS_PLATFORM})"
+echo "==> [5/6] Building Windows 10 GUI desktop executable (${WINDOWS_PLATFORM}, version ${APP_VERSION})"
 # Note: Do NOT pass -clean here so both macOS .app and Windows 10 .exe coexist in build/bin/.
 # Production mode automatically sets -H windowsgui (no console window) and -webview2 download embeds the WebView2 bootstrapper logic.
-HOME="${BUILD_HOME}" "${WAILS_BIN}" build -s -m -nosyncgomod -trimpath -webview2 download -platform "${WINDOWS_PLATFORM}"
+HOME="${BUILD_HOME}" "${WAILS_BIN}" build -s -m -nosyncgomod -trimpath -ldflags "${LDFLAGS}" -webview2 download -platform "${WINDOWS_PLATFORM}"
 
 MAC_BIN="build/bin/r2sync.app/Contents/MacOS/r2sync"
 WIN_BIN="build/bin/r2sync.exe"
@@ -125,9 +142,34 @@ if [[ ! -f "${WIN_BIN}" ]]; then
   exit 1
 fi
 
+echo "==> [6/6] Packaging release artifacts and generating checksums.txt"
+rm -rf "${RELEASE_DIR}"
+mkdir -p "${RELEASE_DIR}"
+
+if command -v ditto >/dev/null 2>&1; then
+  ditto -c -k --sequesterRsrc --keepParent "build/bin/r2sync.app" "${MAC_ZIP}"
+elif command -v zip >/dev/null 2>&1; then
+  (cd build/bin && zip -ry "${ROOT_DIR}/${MAC_ZIP}" "r2sync.app")
+else
+  echo "ERROR: Neither ditto nor zip is available to package r2sync.app" >&2
+  exit 1
+fi
+
+cp "${WIN_BIN}" "${WIN_ASSET}"
+
+if command -v shasum >/dev/null 2>&1; then
+  (cd "${RELEASE_DIR}" && shasum -a 256 "${MAC_ZIP_NAME}" "${WIN_ASSET_NAME}" > checksums.txt && shasum -a 256 -c checksums.txt)
+elif command -v sha256sum >/dev/null 2>&1; then
+  (cd "${RELEASE_DIR}" && sha256sum "${MAC_ZIP_NAME}" "${WIN_ASSET_NAME}" > checksums.txt && sha256sum -c checksums.txt)
+else
+  echo "ERROR: Neither shasum nor sha256sum is available to generate checksums.txt" >&2
+  exit 1
+fi
+
 echo "==> Verifying compiled artifacts"
 file "${MAC_BIN}"
 file "${WIN_BIN}"
-ls -lh "${MAC_BIN}" "${WIN_BIN}"
+ls -lh "${MAC_BIN}" "${WIN_BIN}" "${MAC_ZIP}" "${WIN_ASSET}" "${RELEASE_DIR}/checksums.txt"
+cat "${RELEASE_DIR}/checksums.txt"
 
 echo "==> Build & verification succeeded!"
