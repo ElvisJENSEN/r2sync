@@ -483,6 +483,7 @@ func (m *Manager) NotifyIdle() {
 			m.mu.Lock()
 			m.applying = false
 			m.mu.Unlock()
+			m.recheckPendingIdle()
 		}()
 		_, _ = m.applyVerifiedPackage(ctx, pkg)
 	}()
@@ -548,17 +549,19 @@ func (m *Manager) beginOp() error {
 func (m *Manager) endOp() {
 	m.mu.Lock()
 	m.busyOp = false
-	shouldCheck := !m.closed && !m.applying && m.pendingPkg != nil
+	m.mu.Unlock()
+	m.recheckPendingIdle()
+}
+
+func (m *Manager) recheckPendingIdle() {
+	m.mu.Lock()
+	shouldCheck := !m.closed && !m.busyOp && !m.applying && m.pendingPkg != nil
 	isBusyFn := m.isBusyFn
 	m.mu.Unlock()
 
-	if !shouldCheck {
-		return
+	if shouldCheck && (isBusyFn == nil || !isBusyFn()) {
+		m.NotifyIdle()
 	}
-	if isBusyFn != nil && isBusyFn() {
-		return
-	}
-	m.NotifyIdle()
 }
 
 func (m *Manager) isBusy() bool {

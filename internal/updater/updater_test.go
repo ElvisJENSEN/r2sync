@@ -688,3 +688,224 @@ func TestUpdaterChecksumGuardIdleGateAndRollback(t *testing.T) {
 func srvURL(r *http.Request) string {
 	return "http://" + r.Host
 }
+
+func buildChainedSymlinkEscapeZip(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	addSymlink := func(name, target string) {
+		hdr := &zip.FileHeader{
+			Name:   name,
+			Method: zip.Store,
+		}
+		hdr.SetMode(os.ModeSymlink | 0o777)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("create symlink entry %q: %v", name, err)
+		}
+		if _, err := w.Write([]byte(target)); err != nil {
+			t.Fatalf("write symlink target %q: %v", target, err)
+		}
+	}
+	addFile := func(name, body string, mode os.FileMode) {
+		hdr := &zip.FileHeader{
+			Name:   name,
+			Method: zip.Deflate,
+		}
+		hdr.SetMode(mode)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("create file entry %q: %v", name, err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatalf("write file entry %q: %v", name, err)
+		}
+	}
+
+	addFile("r2sync.app/Contents/MacOS/r2sync", "ok-bin", 0o755)
+	// Step 1: symlink resolving to extraction root (must be rejected!).
+	addSymlink("sub/d", "..")
+	// Step 2: chained symlink through sub/d aiming outside extraction root.
+	addSymlink("sub/d/x", "../outside")
+	// Step 3: regular file written through the chained symlink.
+	addFile("sub/d/x/pwned.txt", "pwned", 0o644)
+
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestExtractMacAppBundleRejectsChainedSymlinkEscapeAndDriveSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink archive test")
+	}
+
+	tmp := t.TempDir()
+	stageDir := filepath.Join(tmp, "stage")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatalf("mkdir stageDir: %v", err)
+	}
+
+	// Case 1: 2-step chained symlink escape (sub/d -> .., sub/d/x -> ../outside, sub/d/x/pwned.txt).
+	chainZip := filepath.Join(tmp, "chain.zip")
+	if err := os.WriteFile(chainZip, buildChainedSymlinkEscapeZip(t), 0o600); err != nil {
+		t.Fatalf("write chain zip: %v", err)
+	}
+	if _, err := extractMacAppBundleFromZip(chainZip, stageDir, "r2sync.app", "r2sync"); err == nil {
+		t.Fatalf("expected error on chained symlink escape zip")
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "outside")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("outside directory created via chained symlink escape")
+	}
+
+	// Case 2: drive-qualified symlink target (C:\evil).
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	hdr := &zip.FileHeader{Name: "r2sync.app/Contents/MacOS/r2sync", Method: zip.Deflate}
+	hdr.SetMode(0o755)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatalf("create mac bin: %v", err)
+	}
+	_, _ = w.Write([]byte("bin"))
+	sh := &zip.FileHeader{Name: "r2sync.app/Contents/link", Method: zip.Store}
+	sh.SetMode(os.ModeSymlink | 0o777)
+	sw, err := zw.CreateHeader(sh)
+	if err != nil {
+		t.Fatalf("create drive symlink: %v", err)
+	}
+	_, _ = sw.Write([]byte(`C:\evil`))
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close drive zip: %v", err)
+	}
+	driveZip := filepath.Join(tmp, "drive.zip")
+	if err := os.WriteFile(driveZip, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write drive zip: %v", err)
+	}
+	stageDir2 := filepath.Join(tmp, "stage2")
+	if err := os.MkdirAll(stageDir2, 0o755); err != nil {
+		t.Fatalf("mkdir stageDir2: %v", err)
+	}
+	if _, err := extractMacAppBundleFromZip(driveZip, stageDir2, "r2sync.app", "r2sync"); err == nil || !strings.Contains(err.Error(), "unsafe symlink target") {
+		t.Fatalf("expected unsafe symlink target error for drive-qualified symlink, got %v", err)
+	}
+
+	// Case 3: regular file must refuse overwriting an existing symlink inside stageDir.
+	var ovBuf bytes.Buffer
+	ovw := zip.NewWriter(&ovBuf)
+	lh := &zip.FileHeader{Name: "r2sync.app/Contents/MacOS/r2sync", Method: zip.Store}
+	lh.SetMode(os.ModeSymlink | 0o777)
+	lw, err := ovw.CreateHeader(lh)
+	if err != nil {
+		t.Fatalf("create link: %v", err)
+	}
+	_, _ = lw.Write([]byte("target"))
+	fh := &zip.FileHeader{Name: "r2sync.app/Contents/MacOS/r2sync", Method: zip.Deflate}
+	fh.SetMode(0o755)
+	fw, err := ovw.CreateHeader(fh)
+	if err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+	_, _ = fw.Write([]byte("overwrite"))
+	if err := ovw.Close(); err != nil {
+		t.Fatalf("close overwrite zip: %v", err)
+	}
+	ovZip := filepath.Join(tmp, "overwrite.zip")
+	if err := os.WriteFile(ovZip, ovBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write overwrite zip: %v", err)
+	}
+	stageDir3 := filepath.Join(tmp, "stage3")
+	if err := os.MkdirAll(stageDir3, 0o755); err != nil {
+		t.Fatalf("mkdir stageDir3: %v", err)
+	}
+	if _, err := extractMacAppBundleFromZip(ovZip, stageDir3, "r2sync.app", "r2sync"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected refusal when regular file targets existing symlink, got %v", err)
+	}
+}
+
+func TestDefaultRelaunchRejectsEmptyTarget(t *testing.T) {
+	for _, input := range []string{"", "   ", "\t\n"} {
+		if err := DefaultRelaunch("darwin", input); err == nil {
+			t.Fatalf("DefaultRelaunch(darwin, %q) = nil, want error", input)
+		}
+		if err := DefaultRelaunch("windows", input); err == nil {
+			t.Fatalf("DefaultRelaunch(windows, %q) = nil, want error", input)
+		}
+	}
+}
+
+func TestNotifyIdleRetriesWhenApplyReparksDuringConcurrentTask(t *testing.T) {
+	tmp := t.TempDir()
+	exePath := filepath.Join(tmp, "r2sync.exe")
+	if err := os.WriteFile(exePath, []byte("win-v1.1.0"), 0o755); err != nil {
+		t.Fatalf("write original exe: %v", err)
+	}
+	newContent := []byte("win-v1.2.0-reparked")
+	pkgPath := filepath.Join(tmp, "r2sync-windows-amd64.exe")
+	if err := os.WriteFile(pkgPath, newContent, 0o600); err != nil {
+		t.Fatalf("write package: %v", err)
+	}
+
+	var (
+		busyCalls atomic.Int32
+		restarts  atomic.Int32
+		restarted = make(chan string, 1)
+	)
+
+	cfg := config.DefaultConfig()
+	mgr := NewManager(cfg, ManagerOptions{
+		CurrentVersion: "v1.1.0",
+		CacheDir:       filepath.Join(tmp, "cache"),
+		GOOS:           "windows",
+		GOARCH:         "amd64",
+		ExecutablePath: exePath,
+		IsBusy: func() bool {
+			// Call 1 (NotifyIdle pre-check): false -> spawns goroutine.
+			// Call 2 (applyVerifiedPackage re-check): true -> re-parks pendingPkg while applying==true!
+			// Call 3 (defer recheckPendingIdle): false -> task already finished before applying cleared!
+			// Call 4+ (retry NotifyIdle / applyVerifiedPackage): false -> applies!
+			return busyCalls.Add(1) == 2
+		},
+		OnRestart: func(target string) error {
+			restarts.Add(1)
+			restarted <- target
+			return nil
+		},
+	})
+	defer mgr.Close()
+
+	mgr.mu.Lock()
+	mgr.pendingPkg = &verifiedPackage{
+		release: resolvedRelease{
+			tag:   "v1.2.0",
+			asset: githubAsset{Name: "r2sync-windows-amd64.exe", Size: int64(len(newContent))},
+		},
+		localPath: pkgPath,
+		sha256:    sha256Hex(newContent),
+	}
+	mgr.mu.Unlock()
+
+	mgr.NotifyIdle()
+
+	select {
+	case target := <-restarted:
+		if target != exePath {
+			t.Fatalf("OnRestart target = %q, want %q", target, exePath)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for NotifyIdle defer to retry re-parked update (state=%q, busyCalls=%d)", mgr.Status().State, busyCalls.Load())
+	}
+
+	if got := restarts.Load(); got != 1 {
+		t.Fatalf("OnRestart count = %d, want 1", got)
+	}
+	gotBytes, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read updated exe: %v", err)
+	}
+	if !bytes.Equal(gotBytes, newContent) {
+		t.Fatalf("updated exe = %q, want %q", gotBytes, newContent)
+	}
+}

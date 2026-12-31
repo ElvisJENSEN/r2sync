@@ -60,10 +60,11 @@ func CleanupStaleBackups(goos, exePath string) {
 // DefaultRelaunch spawns a detached relaunch of the updated app bundle (macOS)
 // or executable (Windows/other) without holding parent stdio handles.
 func DefaultRelaunch(goos, targetPath string) error {
-	cleanTarget := filepath.Clean(strings.TrimSpace(targetPath))
-	if cleanTarget == "" {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
 		return errors.New("relaunch target path is empty")
 	}
+	cleanTarget := filepath.Clean(trimmed)
 
 	var cmd *exec.Cmd
 	switch strings.ToLower(strings.TrimSpace(goos)) {
@@ -256,7 +257,7 @@ func validateZipEntryPath(destDirAbs, rawName string) (string, error) {
 		return "", fmt.Errorf("zip entry %q uses absolute path", rawName)
 	}
 	slashName := strings.ReplaceAll(rawName, "\\", "/")
-	if len(slashName) >= 2 && slashName[1] == ':' && isASCIIAlpha(slashName[0]) {
+	if isDriveQualifiedPath(slashName) {
 		return "", fmt.Errorf("zip entry %q uses drive-qualified path", rawName)
 	}
 	for _, seg := range strings.Split(slashName, "/") {
@@ -292,6 +293,10 @@ func extractMacAppBundleFromZip(zipPath, destDir, preferredAppName, preferredExe
 	if err != nil {
 		return "", fmt.Errorf("resolve stage dir %q: %w", destDir, err)
 	}
+	destDirReal, err := filepath.EvalSymlinks(destDirAbs)
+	if err != nil {
+		return "", fmt.Errorf("resolve real stage dir %q: %w", destDirAbs, err)
+	}
 
 	// Validate all entries up front before writing anything.
 	for _, f := range zr.File {
@@ -313,16 +318,27 @@ func extractMacAppBundleFromZip(zipPath, destDir, preferredAppName, preferredExe
 		mode := f.Mode()
 		switch {
 		case f.FileInfo().IsDir():
+			parentReal, err := ensureSafeParentDir(destDirAbs, destDirReal, filepath.Dir(targetPath))
+			if err != nil {
+				return "", err
+			}
+			dirTarget := filepath.Join(parentReal, filepath.Base(targetPath))
+			if !isStrictlyWithinDir(destDirReal, dirTarget) {
+				return "", fmt.Errorf("directory entry %q escapes extraction root", f.Name)
+			}
+			if info, lErr := os.Lstat(dirTarget); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("refusing to traverse symlink for directory entry %q", f.Name)
+			}
 			dirPerm := mode.Perm()
 			if dirPerm == 0 {
 				dirPerm = 0o755
 			}
-			if err := os.MkdirAll(targetPath, dirPerm|0o700); err != nil {
-				return "", fmt.Errorf("create dir %q: %w", targetPath, err)
+			if err := os.MkdirAll(dirTarget, dirPerm|0o700); err != nil {
+				return "", fmt.Errorf("create dir %q: %w", dirTarget, err)
 			}
 
 		case mode&os.ModeSymlink != 0:
-			if err := extractZipSymlink(f, destDirAbs, targetPath); err != nil {
+			if err := extractZipSymlink(f, destDirAbs, destDirReal, targetPath); err != nil {
 				return "", err
 			}
 
@@ -339,7 +355,7 @@ func extractMacAppBundleFromZip(zipPath, destDir, preferredAppName, preferredExe
 			if remaining <= 0 {
 				return "", errors.New("update archive exceeds maximum extracted size")
 			}
-			n, err := extractZipRegularFile(f, targetPath, perm, remaining)
+			n, err := extractZipRegularFile(f, destDirAbs, destDirReal, targetPath, perm, remaining)
 			if err != nil {
 				return "", err
 			}
@@ -347,7 +363,7 @@ func extractMacAppBundleFromZip(zipPath, destDir, preferredAppName, preferredExe
 		}
 	}
 
-	appPath, err := findExtractedAppBundle(destDirAbs, preferredAppName)
+	appPath, err := findExtractedAppBundle(destDirReal, preferredAppName)
 	if err != nil {
 		return "", err
 	}
@@ -357,7 +373,7 @@ func extractMacAppBundleFromZip(zipPath, destDir, preferredAppName, preferredExe
 	return appPath, nil
 }
 
-func extractZipSymlink(f *zip.File, destDirAbs, targetPath string) error {
+func extractZipSymlink(f *zip.File, destDirAbs, destDirReal, targetPath string) error {
 	rc, err := f.Open()
 	if err != nil {
 		return fmt.Errorf("open symlink entry %q: %w", f.Name, err)
@@ -369,27 +385,48 @@ func extractZipSymlink(f *zip.File, destDirAbs, targetPath string) error {
 	}
 
 	linkTarget := strings.TrimSpace(string(rawLink))
-	if linkTarget == "" || filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") {
+	if linkTarget == "" || filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") || isDriveQualifiedPath(linkTarget) {
 		return fmt.Errorf("unsafe symlink target %q in %q", linkTarget, f.Name)
 	}
-	resolved := filepath.Clean(filepath.Join(filepath.Dir(targetPath), filepath.FromSlash(linkTarget)))
-	prefix := destDirAbs + string(os.PathSeparator)
-	if resolved != destDirAbs && !strings.HasPrefix(resolved, prefix) {
+
+	parentReal, err := ensureSafeParentDir(destDirAbs, destDirReal, filepath.Dir(targetPath))
+	if err != nil {
+		return fmt.Errorf("unsafe symlink parent for %q: %w", f.Name, err)
+	}
+	symlinkPath := filepath.Join(parentReal, filepath.Base(targetPath))
+	if !isStrictlyWithinDir(destDirReal, symlinkPath) {
+		return fmt.Errorf("symlink %q escapes extraction root", f.Name)
+	}
+	if _, lErr := os.Lstat(symlinkPath); lErr == nil {
+		return fmt.Errorf("refusing to overwrite existing entry with symlink %q", f.Name)
+	}
+
+	resolved := filepath.Clean(filepath.Join(parentReal, filepath.FromSlash(linkTarget)))
+	if !isStrictlyWithinDir(destDirReal, resolved) {
+		return fmt.Errorf("symlink %q escapes extraction root", f.Name)
+	}
+	resolvedReal, err := resolvePathWithExistingSymlinks(destDirReal, resolved)
+	if err != nil || !isStrictlyWithinDir(destDirReal, resolvedReal) {
 		return fmt.Errorf("symlink %q escapes extraction root", f.Name)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return fmt.Errorf("create symlink parent for %q: %w", targetPath, err)
-	}
-	if err := os.Symlink(linkTarget, targetPath); err != nil {
-		return fmt.Errorf("create symlink %q: %w", targetPath, err)
+	if err := os.Symlink(linkTarget, symlinkPath); err != nil {
+		return fmt.Errorf("create symlink %q: %w", symlinkPath, err)
 	}
 	return nil
 }
 
-func extractZipRegularFile(f *zip.File, targetPath string, perm os.FileMode, maxBytes int64) (int64, error) {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return 0, fmt.Errorf("create parent dir for %q: %w", targetPath, err)
+func extractZipRegularFile(f *zip.File, destDirAbs, destDirReal, targetPath string, perm os.FileMode, maxBytes int64) (int64, error) {
+	parentReal, err := ensureSafeParentDir(destDirAbs, destDirReal, filepath.Dir(targetPath))
+	if err != nil {
+		return 0, fmt.Errorf("unsafe parent dir for %q: %w", f.Name, err)
+	}
+	finalPath := filepath.Join(parentReal, filepath.Base(targetPath))
+	if !isStrictlyWithinDir(destDirReal, finalPath) {
+		return 0, fmt.Errorf("zip entry %q escapes extraction root", f.Name)
+	}
+	if info, lErr := os.Lstat(finalPath); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return 0, fmt.Errorf("refusing to overwrite symlink %q", f.Name)
 	}
 
 	rc, err := f.Open()
@@ -397,10 +434,10 @@ func extractZipRegularFile(f *zip.File, targetPath string, perm os.FileMode, max
 		return 0, fmt.Errorf("open zip entry %q: %w", f.Name, err)
 	}
 
-	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	out, err := os.OpenFile(finalPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
 		_ = rc.Close()
-		return 0, fmt.Errorf("create extracted file %q: %w", targetPath, err)
+		return 0, fmt.Errorf("create extracted file %q: %w", finalPath, err)
 	}
 
 	n, copyErr := io.Copy(out, io.LimitReader(rc, maxBytes+1))
@@ -513,6 +550,10 @@ func extractWindowsExeFromZip(zipPath, destDir, preferredExeName string) (string
 	if err != nil {
 		return "", fmt.Errorf("resolve stage dir %q: %w", destDir, err)
 	}
+	destDirReal, err := filepath.EvalSymlinks(destDirAbs)
+	if err != nil {
+		return "", fmt.Errorf("resolve real stage dir %q: %w", destDirAbs, err)
+	}
 
 	var chosen *zip.File
 	for _, f := range zr.File {
@@ -539,8 +580,8 @@ func extractWindowsExeFromZip(zipPath, destDir, preferredExeName string) (string
 	if targetName == "" {
 		targetName = path.Base(strings.ReplaceAll(chosen.Name, "\\", "/"))
 	}
-	targetPath := filepath.Join(destDirAbs, targetName)
-	if _, err := extractZipRegularFile(chosen, targetPath, 0o755, maxExtractedBytes); err != nil {
+	targetPath := filepath.Join(destDirReal, targetName)
+	if _, err := extractZipRegularFile(chosen, destDirAbs, destDirReal, targetPath, 0o755, maxExtractedBytes); err != nil {
 		return "", err
 	}
 	return targetPath, nil
@@ -587,6 +628,97 @@ func copyFileToStage(srcPath, destDir string) (string, error) {
 func isInsideContentsMacOS(entryName string) bool {
 	norm := strings.ReplaceAll(entryName, "\\", "/")
 	return strings.Contains(norm, "/Contents/MacOS/")
+}
+
+func isStrictlyWithinDir(rootReal, candidate string) bool {
+	prefix := rootReal + string(os.PathSeparator)
+	return strings.HasPrefix(filepath.Clean(candidate), prefix)
+}
+
+func isWithinOrEqualDir(rootReal, candidate string) bool {
+	clean := filepath.Clean(candidate)
+	return clean == rootReal || isStrictlyWithinDir(rootReal, clean)
+}
+
+func isDriveQualifiedPath(p string) bool {
+	slash := strings.ReplaceAll(p, "\\", "/")
+	return len(slash) >= 2 && slash[1] == ':' && isASCIIAlpha(slash[0])
+}
+
+func resolvePathWithExistingSymlinks(destDirReal, target string) (string, error) {
+	cur := filepath.Clean(target)
+	var tail []string
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			realCur, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", evalErr
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				realCur = filepath.Join(realCur, tail[i])
+			}
+			return filepath.Clean(realCur), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if cur == destDirReal {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	return filepath.Clean(target), nil
+}
+
+func ensureSafeParentDir(destDirAbs, destDirReal, parentDir string) (string, error) {
+	cleanParent := filepath.Clean(parentDir)
+	if !isWithinOrEqualDir(destDirAbs, cleanParent) && !isWithinOrEqualDir(destDirReal, cleanParent) {
+		return "", fmt.Errorf("parent directory %q escapes extraction root", parentDir)
+	}
+
+	cur := cleanParent
+	var tail []string
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			realCur, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", fmt.Errorf("resolve symlink ancestor %q: %w", cur, evalErr)
+			}
+			if !isWithinOrEqualDir(destDirReal, realCur) {
+				return "", fmt.Errorf("symlink ancestor %q resolves outside extraction root", cur)
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				realCur = filepath.Join(realCur, tail[i])
+			}
+			realParent := filepath.Clean(realCur)
+			if !isWithinOrEqualDir(destDirReal, realParent) {
+				return "", fmt.Errorf("parent directory %q resolves outside extraction root", parentDir)
+			}
+			if err := os.MkdirAll(realParent, 0o755); err != nil {
+				return "", fmt.Errorf("create parent dir %q: %w", realParent, err)
+			}
+			return realParent, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("stat ancestor %q: %w", cur, err)
+		}
+		if cur == destDirAbs || cur == destDirReal {
+			return "", fmt.Errorf("extraction root %q does not exist", destDirReal)
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return "", fmt.Errorf("parent directory %q escapes extraction root", parentDir)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = next
+	}
 }
 
 func isASCIIAlpha(b byte) bool {
