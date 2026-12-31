@@ -16,7 +16,9 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest
+    # Use macos-15-intel to avoid GitHub-hosted macOS arm64 runner capacity exhaustion;
+    # Xcode's Universal macOS SDK compiles darwin/arm64, darwin/amd64, and windows/amd64 natively.
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

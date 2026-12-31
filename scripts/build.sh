@@ -129,7 +129,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [4/6] Building macOS desktop bundle (${MACOS_PLATFORM}, version ${APP_VERSION})"
+echo "==> [4/6] Building macOS desktop bundles (darwin/amd64 & ${MACOS_PLATFORM}, version ${APP_VERSION})"
+rm -rf "${RELEASE_DIR}"
+mkdir -p "${RELEASE_DIR}"
+
+package_mac_zip() {
+  local out_zip="$1"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto -c -k --sequesterRsrc --keepParent "build/bin/r2sync.app" "${out_zip}"
+  elif command -v zip >/dev/null 2>&1; then
+    (cd build/bin && zip -ry "${ROOT_DIR}/${out_zip}" "r2sync.app")
+  else
+    echo "ERROR: Neither ditto nor zip is available to package r2sync.app" >&2
+    exit 1
+  fi
+}
+
+MAC_AMD64_ZIP_NAME="r2sync-darwin-amd64.zip"
+MAC_AMD64_ZIP="${RELEASE_DIR}/${MAC_AMD64_ZIP_NAME}"
+if [[ "${MACOS_PLATFORM}" != "darwin/amd64" ]]; then
+  HOME="${BUILD_HOME}" "${WAILS_BIN}" build -clean -s -m -nosyncgomod -trimpath -ldflags "${LDFLAGS}" -platform "darwin/amd64"
+  if [[ ! -f "build/bin/r2sync.app/Contents/MacOS/r2sync" ]]; then
+    echo "ERROR: Expected darwin/amd64 binary missing" >&2
+    exit 1
+  fi
+  package_mac_zip "${MAC_AMD64_ZIP}"
+fi
+
 HOME="${BUILD_HOME}" "${WAILS_BIN}" build -clean -s -m -nosyncgomod -trimpath -ldflags "${LDFLAGS}" -platform "${MACOS_PLATFORM}"
 
 echo "==> [5/6] Building Windows 10 GUI desktop executable (${WINDOWS_PLATFORM}, version ${APP_VERSION})"
@@ -151,24 +177,19 @@ if [[ ! -f "${WIN_BIN}" ]]; then
 fi
 
 echo "==> [6/6] Packaging release artifacts and generating checksums.txt"
-rm -rf "${RELEASE_DIR}"
-mkdir -p "${RELEASE_DIR}"
-
-if command -v ditto >/dev/null 2>&1; then
-  ditto -c -k --sequesterRsrc --keepParent "build/bin/r2sync.app" "${MAC_ZIP}"
-elif command -v zip >/dev/null 2>&1; then
-  (cd build/bin && zip -ry "${ROOT_DIR}/${MAC_ZIP}" "r2sync.app")
-else
-  echo "ERROR: Neither ditto nor zip is available to package r2sync.app" >&2
-  exit 1
-fi
-
+package_mac_zip "${MAC_ZIP}"
 cp "${WIN_BIN}" "${WIN_ASSET}"
 
+RELEASE_ASSETS=()
+if [[ -f "${MAC_AMD64_ZIP}" && "${MAC_ZIP_NAME}" != "${MAC_AMD64_ZIP_NAME}" ]]; then
+  RELEASE_ASSETS+=("${MAC_AMD64_ZIP_NAME}")
+fi
+RELEASE_ASSETS+=("${MAC_ZIP_NAME}" "${WIN_ASSET_NAME}")
+
 if command -v shasum >/dev/null 2>&1; then
-  (cd "${RELEASE_DIR}" && shasum -a 256 "${MAC_ZIP_NAME}" "${WIN_ASSET_NAME}" > checksums.txt && shasum -a 256 -c checksums.txt)
+  (cd "${RELEASE_DIR}" && shasum -a 256 "${RELEASE_ASSETS[@]}" > checksums.txt && shasum -a 256 -c checksums.txt)
 elif command -v sha256sum >/dev/null 2>&1; then
-  (cd "${RELEASE_DIR}" && sha256sum "${MAC_ZIP_NAME}" "${WIN_ASSET_NAME}" > checksums.txt && sha256sum -c checksums.txt)
+  (cd "${RELEASE_DIR}" && sha256sum "${RELEASE_ASSETS[@]}" > checksums.txt && sha256sum -c checksums.txt)
 else
   echo "ERROR: Neither shasum nor sha256sum is available to generate checksums.txt" >&2
   exit 1
