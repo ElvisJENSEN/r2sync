@@ -2,11 +2,14 @@ package syncer
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +55,9 @@ type TaskProgress struct {
 	QueueCompleted int         `json:"queueCompleted"`
 	QueueTotal     int         `json:"queueTotal"`
 	QueueRemaining int         `json:"queueRemaining"`
+	SegmentIndex   int         `json:"segmentIndex"`
+	SegmentTotal   int         `json:"segmentTotal"`
+	UploadThreads  int         `json:"uploadThreads"`
 	Message        string      `json:"message"`
 	LastError      string      `json:"lastError"`
 }
@@ -73,6 +79,7 @@ type EngineOptions struct {
 	HeadPollBackoffAfter     time.Duration
 	DownloadPollInterval     time.Duration
 	PartSize                 int64
+	SegmentSize              int64
 }
 
 func normalizeOptions(opts EngineOptions) EngineOptions {
@@ -90,6 +97,9 @@ func normalizeOptions(opts EngineOptions) EngineOptions {
 	}
 	if opts.PartSize <= 0 {
 		opts.PartSize = r2.PartSizeBytes
+	}
+	if opts.SegmentSize <= 0 {
+		opts.SegmentSize = r2.DefaultRelaySegmentBytes
 	}
 	return opts
 }
@@ -727,12 +737,47 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 				}
 				remoteKey := strings.TrimSpace(wrec.RemoteKey)
 				if remoteKey == "" {
-					remoteKey = cfg.Prefix + "files/" + wrec.RelPath
+					if wrec.SegmentTotal > 1 && wrec.SegmentIndex > 0 {
+						remoteKey = cfg.Prefix + "files/" + r2.FormatSegmentRelPath(wrec.RelPath, wrec.SegmentIndex, wrec.SegmentTotal)
+					} else {
+						remoteKey = cfg.Prefix + "files/" + wrec.RelPath
+					}
 				}
 
-				if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, remoteKey, wrec.RelPath, wrec.SyncedSize, true); err != nil {
+				waitDone := wrec.SyncedSize
+				if wrec.SegmentTotal >= 2 && wrec.SegmentBaseSize > 0 && wrec.SegmentIndex > 0 {
+					if end := int64(wrec.SegmentIndex) * wrec.SegmentBaseSize; end < waitDone {
+						waitDone = end
+					}
+				}
+
+				if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, remoteKey, wrec.RelPath, waitDone, wrec.SyncedSize, wrec.SegmentIndex, wrec.SegmentTotal, true); err != nil {
 					e.handleWorkerError(ctx, taskID, config.RoleUploader, err)
 					return
+				}
+
+				if wrec.SegmentTotal > 1 && wrec.SegmentIndex < wrec.SegmentTotal {
+					e.mu.Lock()
+					if e.activeTaskID == taskID {
+						e.currentUploadRel = wrec.RelPath
+					}
+					e.mu.Unlock()
+
+					relayErr := e.relayMultiSegmentFile(ctx, taskID, cfg, tm, qg, wrec.RelPath, wrec.SegmentIndex+1, &wrec)
+
+					e.mu.Lock()
+					if e.activeTaskID == taskID && e.currentUploadRel == wrec.RelPath {
+						e.currentUploadRel = ""
+					}
+					e.mu.Unlock()
+
+					if relayErr != nil {
+						e.handleWorkerError(ctx, taskID, config.RoleUploader, relayErr)
+						return
+					}
+					lastSyncedFile = wrec.RelPath
+					lastSyncedSize = wrec.SyncedSize
+					continue
 				}
 
 				wrec.Status = state.StatusSynced
@@ -770,6 +815,26 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 		}
 		fileSize := fileInfo.Size()
 
+		if fileSize > e.segmentSize() {
+			if err := e.relayMultiSegmentFile(ctx, taskID, cfg, tm, qg, relPath, 1, nil); err != nil {
+				e.handleWorkerError(ctx, taskID, config.RoleUploader, err)
+				return
+			}
+
+			lastSyncedFile = relPath
+			lastSyncedSize = fileSize
+
+			e.mu.Lock()
+			if e.activeTaskID == taskID {
+				e.currentUploadRel = ""
+				e.batchCompleted++
+				e.progress.QueueCompleted = e.batchCompleted
+				e.progress.QueueRemaining = len(e.uploadQueue)
+			}
+			e.mu.Unlock()
+			continue
+		}
+
 		// Step (b): Pre-flight quota check (and drain any untracked pending relay objects on R2 first).
 		e.updateTaskProgress(taskID, func(p *TaskProgress) {
 			p.Active = true
@@ -779,58 +844,16 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 			p.BytesDone = 0
 			p.BytesTotal = fileSize
 			p.SpeedBPS = 0
+			p.SegmentIndex = 0
+			p.SegmentTotal = 0
+			p.UploadThreads = cfg.UploadConcurrency
 			p.Message = "正在执行 Cloudflare R2 免费额度预检..."
 			p.LastError = ""
 		})
 
-		snap, preErr := qg.PreFlightUpload(ctx, cfg, fileSize)
-		if snap.CheckedAt > 0 {
-			e.emitQuota(snap)
-		}
-
-		var preQuotaErr *r2.QuotaExceededError
-		isQuotaErr := errors.As(preErr, &preQuotaErr) && preQuotaErr != nil
-		if preErr != nil && !isQuotaErr {
-			e.handleWorkerError(ctx, taskID, config.RoleUploader, preErr)
-			return
-		}
-
-		if len(snap.RelayPendingObjects) > 0 {
-			// Only block before draining if monthly Class A/B operation limits themselves
-			// cannot even afford HeadObject polling; storage overages caused by in-flight
-			// relay objects will clear once the downloader pulls and deletes them.
-			if isQuotaErr && (snap.UsedClassAOps > r2.SafeClassALimitOps || snap.UsedClassBOps+1 > r2.SafeClassBLimitOps) {
-				e.handleWorkerError(ctx, taskID, config.RoleUploader, preErr)
-				return
-			}
-
-			pending := make([]r2.ObjectMeta, len(snap.RelayPendingObjects))
-			copy(pending, snap.RelayPendingObjects)
-			sortPendingObjects(pending)
-
-			for _, pobj := range pending {
-				if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, pobj.Key, pobj.RelPath, pobj.Size, true); err != nil {
-					e.handleWorkerError(ctx, taskID, config.RoleUploader, err)
-					return
-				}
-				if e.store != nil {
-					if rec, ok := e.store.GetFile(cfg.SyncDir, pobj.RelPath); ok && rec.Status == state.StatusWaitingRemote {
-						rec.Status = state.StatusSynced
-						rec.UpdatedAt = time.Now().Unix()
-						_ = e.store.UpsertFile(cfg.SyncDir, rec)
-						e.emitFilesChanged()
-					}
-				}
-			}
-
-			// Re-run PreFlightUpload after pending remote objects have drained.
-			snap, preErr = qg.PreFlightUpload(ctx, cfg, fileSize)
-			if snap.CheckedAt > 0 {
-				e.emitQuota(snap)
-			}
-		}
-
-		if preErr != nil {
+		if preErr := e.preFlightAndDrain(ctx, taskID, cfg, qg, tm, func() (r2.QuotaSnapshot, error) {
+			return qg.PreFlightUpload(ctx, cfg, fileSize)
+		}); preErr != nil {
 			e.handleWorkerError(ctx, taskID, config.RoleUploader, preErr)
 			return
 		}
@@ -854,6 +877,9 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 			p.BytesDone = 0
 			p.BytesTotal = fileSize
 			p.SpeedBPS = 0
+			p.SegmentIndex = 0
+			p.SegmentTotal = 0
+			p.UploadThreads = cfg.UploadConcurrency
 			p.Message = "正在计算文件 SHA-256 校验值..."
 		})
 
@@ -865,6 +891,9 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 				p.BytesDone = done
 				p.BytesTotal = total
 				p.SpeedBPS = bps
+				p.SegmentIndex = 0
+				p.SegmentTotal = 0
+				p.UploadThreads = cfg.UploadConcurrency
 			})
 		})
 		if hashErr != nil {
@@ -884,6 +913,9 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 			p.BytesDone = 0
 			p.BytesTotal = fileSize
 			p.SpeedBPS = 0
+			p.SegmentIndex = 0
+			p.SegmentTotal = 0
+			p.UploadThreads = cfg.UploadConcurrency
 			p.Message = "正在分片上传至 Cloudflare R2..."
 		})
 
@@ -895,6 +927,9 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 				p.BytesDone = ev.BytesDone
 				p.BytesTotal = ev.BytesTotal
 				p.SpeedBPS = bps
+				p.SegmentIndex = 0
+				p.SegmentTotal = 0
+				p.UploadThreads = cfg.UploadConcurrency
 			})
 		})
 		if upErr != nil {
@@ -925,7 +960,7 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 		}
 
 		// Step (c.4): Poll HeadObject until downloader verifies and deletes object from R2 (404).
-		if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, remoteKey, relPath, fileSize, false); err != nil {
+		if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, remoteKey, relPath, fileSize, fileSize, 0, 0, false); err != nil {
 			e.handleWorkerError(ctx, taskID, config.RoleUploader, err)
 			return
 		}
@@ -962,6 +997,405 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 	}
 }
 
+func (e *Engine) segmentSize() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.opts.SegmentSize <= 0 {
+		return r2.DefaultRelaySegmentBytes
+	}
+	return e.opts.SegmentSize
+}
+
+func (e *Engine) preFlightAndDrain(
+	ctx context.Context,
+	taskID uint64,
+	cfg config.Config,
+	qg *r2.QuotaGuard,
+	tm *r2.TransferManager,
+	preFlightFn func() (r2.QuotaSnapshot, error),
+) error {
+	snap, preErr := preFlightFn()
+	if snap.CheckedAt > 0 {
+		e.emitQuota(snap)
+	}
+
+	var preQuotaErr *r2.QuotaExceededError
+	isQuotaErr := errors.As(preErr, &preQuotaErr) && preQuotaErr != nil
+	if preErr != nil && !isQuotaErr {
+		return preErr
+	}
+
+	if len(snap.RelayPendingObjects) > 0 {
+		// Only block before draining if monthly Class A/B operation limits themselves
+		// cannot even afford HeadObject polling; storage overages caused by in-flight
+		// relay objects will clear once the downloader pulls and deletes them.
+		if isQuotaErr && (snap.UsedClassAOps > r2.SafeClassALimitOps || snap.UsedClassBOps+1 > r2.SafeClassBLimitOps) {
+			return preErr
+		}
+
+		if err := e.drainPendingObjects(ctx, taskID, cfg, qg, tm, snap.RelayPendingObjects); err != nil {
+			return err
+		}
+
+		snap, preErr = preFlightFn()
+		if snap.CheckedAt > 0 {
+			e.emitQuota(snap)
+		}
+	}
+
+	return preErr
+}
+
+func (e *Engine) drainPendingObjects(
+	ctx context.Context,
+	taskID uint64,
+	cfg config.Config,
+	qg *r2.QuotaGuard,
+	tm *r2.TransferManager,
+	pending []r2.ObjectMeta,
+) error {
+	copied := make([]r2.ObjectMeta, len(pending))
+	copy(copied, pending)
+	sortPendingObjects(copied)
+
+	for _, pobj := range copied {
+		waitTotal := pobj.Size
+		if pobj.TotalSize > 0 {
+			waitTotal = pobj.TotalSize
+		}
+		if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, pobj.Key, pobj.RelPath, waitTotal, waitTotal, pobj.SegmentIndex, pobj.SegmentTotal, true); err != nil {
+			return err
+		}
+		if e.store != nil {
+			if rec, ok := e.store.GetFile(cfg.SyncDir, pobj.RelPath); ok && rec.Status == state.StatusWaitingRemote {
+				if rec.SegmentTotal <= 1 || rec.SegmentIndex >= rec.SegmentTotal {
+					rec.Status = state.StatusSynced
+					rec.UpdatedAt = time.Now().Unix()
+					_ = e.store.UpsertFile(cfg.SyncDir, rec)
+					e.emitFilesChanged()
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) relayMultiSegmentFile(
+	ctx context.Context,
+	taskID uint64,
+	cfg config.Config,
+	tm *r2.TransferManager,
+	qg *r2.QuotaGuard,
+	relPath string,
+	startSegIdx int,
+	resumedRec *state.FileRecord,
+) error {
+	localPath := filepath.Join(filepath.Clean(cfg.SyncDir), filepath.FromSlash(relPath))
+
+	var (
+		segBaseSize   int64
+		segTotal      int
+		totalSize     int64
+		expectedMtime int64
+		totalSHA      string
+		sessionID     string
+	)
+
+	if resumedRec != nil {
+		segBaseSize = resumedRec.SegmentBaseSize
+		segTotal = resumedRec.SegmentTotal
+		totalSize = resumedRec.SyncedSize
+		expectedMtime = resumedRec.SyncedMtime
+		totalSHA = strings.ToLower(strings.TrimSpace(resumedRec.SHA256))
+		sessionID = strings.TrimSpace(resumedRec.SessionID)
+
+		if segBaseSize <= 0 {
+			return fmt.Errorf("cannot resume segmented relay for %q: missing segmentBaseSize", relPath)
+		}
+		if segTotal < 2 || startSegIdx < 2 || startSegIdx > segTotal {
+			return fmt.Errorf("cannot resume segmented relay for %q: invalid segment cursor %d/%d", relPath, startSegIdx, segTotal)
+		}
+		if sessionID == "" {
+			return fmt.Errorf("cannot resume segmented relay for %q: missing sessionId", relPath)
+		}
+		if totalSHA == "" {
+			return fmt.Errorf("cannot resume segmented relay for %q: missing total sha256", relPath)
+		}
+		if totalSize <= 0 || int(ceilDivInt64(totalSize, segBaseSize)) != segTotal {
+			return fmt.Errorf("cannot resume segmented relay for %q: inconsistent size %d / base %d / total %d", relPath, totalSize, segBaseSize, segTotal)
+		}
+		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			return err
+		}
+	} else {
+		segBaseSize = e.segmentSize()
+		if startSegIdx != 1 {
+			return fmt.Errorf("fresh segmented relay for %q must start at segment 1, got %d", relPath, startSegIdx)
+		}
+		fileInfo, err := os.Stat(localPath)
+		if err != nil {
+			return fmt.Errorf("stat %q: %w", relPath, err)
+		}
+		totalSize = fileInfo.Size()
+		expectedMtime = fileInfo.ModTime().Unix()
+		segTotal = int(ceilDivInt64(totalSize, segBaseSize))
+		if segTotal < 2 {
+			return fmt.Errorf("file %q (%d B) does not require multi-segment relay at segmentSize %d", relPath, totalSize, segBaseSize)
+		}
+		sessionID, err = newRelaySessionID()
+		if err != nil {
+			return fmt.Errorf("generate segment session id: %w", err)
+		}
+	}
+
+	buildRemaining := func(fromSeg int) (int64, []int64) {
+		rem := make([]int64, 0, segTotal-fromSeg+1)
+		for s := fromSeg; s <= segTotal; s++ {
+			offset := int64(s-1) * segBaseSize
+			length := segBaseSize
+			if left := totalSize - offset; left < length {
+				length = left
+			}
+			rem = append(rem, length)
+		}
+		return rem[0], rem
+	}
+
+	// Pre-flight across all remaining segments before hashing or uploading startSegIdx.
+	curLen, remSizes := buildRemaining(startSegIdx)
+	e.updateTaskProgress(taskID, func(p *TaskProgress) {
+		p.Active = true
+		p.Role = config.RoleUploader
+		p.Phase = PhasePreFlight
+		p.CurrentFile = relPath
+		p.BytesDone = int64(startSegIdx-1) * segBaseSize
+		p.BytesTotal = totalSize
+		p.SpeedBPS = 0
+		p.SegmentIndex = startSegIdx
+		p.SegmentTotal = segTotal
+		p.UploadThreads = cfg.UploadConcurrency
+		p.Message = fmt.Sprintf("正在执行分段 %d/%d 及剩余分段额度预检...", startSegIdx, segTotal)
+		p.LastError = ""
+	})
+	if err := e.preFlightAndDrain(ctx, taskID, cfg, qg, tm, func() (r2.QuotaSnapshot, error) {
+		return qg.PreFlightUploadSegments(ctx, cfg, curLen, remSizes)
+	}); err != nil {
+		return err
+	}
+
+	if resumedRec == nil {
+		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			return err
+		}
+
+		hashSpeed := newSpeedTracker()
+		e.updateTaskProgress(taskID, func(p *TaskProgress) {
+			p.Active = true
+			p.Role = config.RoleUploader
+			p.Phase = PhaseHashing
+			p.CurrentFile = relPath
+			p.BytesDone = 0
+			p.BytesTotal = totalSize
+			p.SpeedBPS = 0
+			p.SegmentIndex = 1
+			p.SegmentTotal = segTotal
+			p.UploadThreads = cfg.UploadConcurrency
+			p.Message = fmt.Sprintf("正在计算大文件整文件 SHA-256（共 %d 段）...", segTotal)
+		})
+
+		shaHex, hashedSize, hashErr := r2.ComputeFileSHA256(ctx, localPath, func(done, total int64) {
+			bps := hashSpeed.Observe(done)
+			e.updateTaskProgress(taskID, func(p *TaskProgress) {
+				p.Phase = PhaseHashing
+				p.CurrentFile = relPath
+				p.BytesDone = done
+				p.BytesTotal = total
+				p.SpeedBPS = bps
+				p.SegmentIndex = 1
+				p.SegmentTotal = segTotal
+				p.UploadThreads = cfg.UploadConcurrency
+			})
+		})
+		if hashErr != nil {
+			return hashErr
+		}
+		if hashedSize != totalSize {
+			return fmt.Errorf("source file %q size changed during hashing (%d->%d)", relPath, totalSize, hashedSize)
+		}
+		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			return err
+		}
+		totalSHA = shaHex
+	}
+
+	for segIdx := startSegIdx; segIdx <= segTotal; segIdx++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			return err
+		}
+
+		segOffset := int64(segIdx-1) * segBaseSize
+		segLen := segBaseSize
+		if left := totalSize - segOffset; left < segLen {
+			segLen = left
+		}
+
+		if segIdx > startSegIdx {
+			segCurLen, segRemSizes := buildRemaining(segIdx)
+			e.updateTaskProgress(taskID, func(p *TaskProgress) {
+				p.Active = true
+				p.Role = config.RoleUploader
+				p.Phase = PhasePreFlight
+				p.CurrentFile = relPath
+				p.BytesDone = segOffset
+				p.BytesTotal = totalSize
+				p.SpeedBPS = 0
+				p.SegmentIndex = segIdx
+				p.SegmentTotal = segTotal
+				p.UploadThreads = cfg.UploadConcurrency
+				p.Message = fmt.Sprintf("正在执行分段 %d/%d 及剩余分段额度预检...", segIdx, segTotal)
+				p.LastError = ""
+			})
+			if err := e.preFlightAndDrain(ctx, taskID, cfg, qg, tm, func() (r2.QuotaSnapshot, error) {
+				return qg.PreFlightUploadSegments(ctx, cfg, segCurLen, segRemSizes)
+			}); err != nil {
+				return err
+			}
+			if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+				return err
+			}
+		}
+
+		segHashSpeed := newSpeedTracker()
+		e.updateTaskProgress(taskID, func(p *TaskProgress) {
+			p.Active = true
+			p.Role = config.RoleUploader
+			p.Phase = PhaseHashing
+			p.CurrentFile = relPath
+			p.BytesDone = segOffset
+			p.BytesTotal = totalSize
+			p.SpeedBPS = 0
+			p.SegmentIndex = segIdx
+			p.SegmentTotal = segTotal
+			p.UploadThreads = cfg.UploadConcurrency
+			p.Message = fmt.Sprintf("正在计算分段 %d/%d 的 SHA-256 校验值...", segIdx, segTotal)
+		})
+
+		segSHA, hashErr := r2.ComputeSectionSHA256(ctx, localPath, segOffset, segLen, func(done, _ int64) {
+			bps := segHashSpeed.Observe(done)
+			e.updateTaskProgress(taskID, func(p *TaskProgress) {
+				p.Phase = PhaseHashing
+				p.CurrentFile = relPath
+				p.BytesDone = segOffset + done
+				p.BytesTotal = totalSize
+				p.SpeedBPS = bps
+				p.SegmentIndex = segIdx
+				p.SegmentTotal = segTotal
+				p.UploadThreads = cfg.UploadConcurrency
+			})
+		})
+		if hashErr != nil {
+			return hashErr
+		}
+		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			return err
+		}
+
+		segKey := cfg.Prefix + "files/" + r2.FormatSegmentRelPath(relPath, segIdx, segTotal)
+		upSpeed := newSpeedTracker()
+		e.updateTaskProgress(taskID, func(p *TaskProgress) {
+			p.Active = true
+			p.Role = config.RoleUploader
+			p.Phase = PhaseUploading
+			p.CurrentFile = relPath
+			p.BytesDone = segOffset
+			p.BytesTotal = totalSize
+			p.SpeedBPS = 0
+			p.SegmentIndex = segIdx
+			p.SegmentTotal = segTotal
+			p.UploadThreads = cfg.UploadConcurrency
+			p.Message = fmt.Sprintf("正在并发上传分段 %d/%d 至 Cloudflare R2...", segIdx, segTotal)
+		})
+
+		upErr := tm.UploadSection(ctx, localPath, segKey, r2.SegmentUploadSpec{
+			SessionID:    sessionID,
+			SegmentIndex: segIdx,
+			SegmentTotal: segTotal,
+			Offset:       segOffset,
+			Length:       segLen,
+			SegmentSHA:   segSHA,
+			TotalSize:    totalSize,
+			TotalSHA:     totalSHA,
+			MtimeUnix:    expectedMtime,
+		}, func(ev r2.ProgressEvent) {
+			bps := upSpeed.Observe(ev.BytesDone)
+			e.updateTaskProgress(taskID, func(p *TaskProgress) {
+				p.Phase = PhaseUploading
+				p.CurrentFile = relPath
+				p.BytesDone = segOffset + ev.BytesDone
+				p.BytesTotal = totalSize
+				p.SpeedBPS = bps
+				p.SegmentIndex = segIdx
+				p.SegmentTotal = segTotal
+				p.UploadThreads = cfg.UploadConcurrency
+			})
+		})
+		if upErr != nil {
+			return upErr
+		}
+
+		if e.store != nil {
+			if err := e.store.UpsertFile(cfg.SyncDir, state.FileRecord{
+				RelPath:         relPath,
+				Status:          state.StatusWaitingRemote,
+				SyncedSize:      totalSize,
+				SyncedMtime:     expectedMtime,
+				SHA256:          totalSHA,
+				RemoteKey:       segKey,
+				SegmentIndex:    segIdx,
+				SegmentTotal:    segTotal,
+				SegmentBaseSize: segBaseSize,
+				SessionID:       sessionID,
+				UpdatedAt:       time.Now().Unix(),
+			}); err != nil {
+				return err
+			}
+		}
+		e.emitFilesChanged()
+
+		if err := e.syncRemoteLedger(ctx, cfg, tm); err != nil {
+			return err
+		}
+
+		if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, segKey, relPath, segOffset+segLen, totalSize, segIdx, segTotal, false); err != nil {
+			return err
+		}
+	}
+
+	if e.store != nil {
+		finalKey := cfg.Prefix + "files/" + r2.FormatSegmentRelPath(relPath, segTotal, segTotal)
+		if err := e.store.UpsertFile(cfg.SyncDir, state.FileRecord{
+			RelPath:         relPath,
+			Status:          state.StatusSynced,
+			SyncedSize:      totalSize,
+			SyncedMtime:     expectedMtime,
+			SHA256:          totalSHA,
+			RemoteKey:       finalKey,
+			SegmentIndex:    segTotal,
+			SegmentTotal:    segTotal,
+			SegmentBaseSize: segBaseSize,
+			SessionID:       sessionID,
+			UpdatedAt:       time.Now().Unix(),
+		}); err != nil {
+			return err
+		}
+	}
+	e.emitFilesChanged()
+	return nil
+}
+
 func (e *Engine) waitUntilRemoteDeleted(
 	ctx context.Context,
 	taskID uint64,
@@ -969,7 +1403,8 @@ func (e *Engine) waitUntilRemoteDeleted(
 	qg *r2.QuotaGuard,
 	tm *r2.TransferManager,
 	remoteKey, relPath string,
-	fileSize int64,
+	bytesDone, bytesTotal int64,
+	segIndex, segTotal int,
 	immediateFirstCheck bool,
 ) error {
 	waitStarted := time.Now()
@@ -992,10 +1427,19 @@ func (e *Engine) waitUntilRemoteDeleted(
 		p.Role = config.RoleUploader
 		p.Phase = PhaseWaitingRemote
 		p.CurrentFile = relPath
-		p.BytesDone = fileSize
-		p.BytesTotal = fileSize
+		p.BytesDone = bytesDone
+		p.BytesTotal = bytesTotal
 		p.SpeedBPS = 0
-		p.Message = "已上传至 R2，正在等待下载端接收校验并清理 R2 对象..."
+		p.UploadThreads = cfg.UploadConcurrency
+		if segTotal >= 2 {
+			p.SegmentIndex = segIndex
+			p.SegmentTotal = segTotal
+			p.Message = fmt.Sprintf("分段 %d/%d 已上传至 R2，正在等待下载端接收校验并清理...", segIndex, segTotal)
+		} else {
+			p.SegmentIndex = 0
+			p.SegmentTotal = 0
+			p.Message = "已上传至 R2，正在等待下载端接收校验并清理 R2 对象..."
+		}
 	})
 
 	for {
@@ -1116,6 +1560,9 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 		p.QueueCompleted = 0
 		p.QueueTotal = 0
 		p.QueueRemaining = 0
+		p.SegmentIndex = 0
+		p.SegmentTotal = 0
+		p.UploadThreads = 0
 		p.Message = "正在检查 R2 待接收文件与免费额度..."
 		p.LastError = ""
 	})
@@ -1147,6 +1594,9 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 			p.QueueCompleted = 0
 			p.QueueTotal = 0
 			p.QueueRemaining = 0
+			p.SegmentIndex = 0
+			p.SegmentTotal = 0
+			p.UploadThreads = 0
 			p.Message = "暂无待接收的中转文件"
 		})
 		return nil
@@ -1165,9 +1615,9 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 
 		remaining := total - idx - 1
 
-		// Hydrate SHA256/OrigMtime once via HeadObject when ListObjects omitted user metadata,
-		// avoiding a duplicate HeadObject inside DownloadAndCleanup while preserving SHA256 for history.
-		if strings.TrimSpace(obj.SHA256) == "" {
+		// Hydrate SHA256/OrigMtime/segment metadata once via HeadObject when ListObjects omitted user metadata,
+		// avoiding a duplicate HeadObject inside DownloadObjectAndCleanup while preserving metadata for progress and history.
+		if strings.TrimSpace(obj.SHA256) == "" || (obj.SegmentTotal >= 2 && (obj.SegmentID == "" || obj.TotalSize <= 0)) {
 			headMeta, exists, headErr := tm.HeadObject(taskCtx, obj.Key)
 			if headErr != nil {
 				e.handleWorkerError(taskCtx, taskID, config.RoleDownloader, headErr)
@@ -1180,45 +1630,113 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 			obj.SHA256 = headMeta.SHA256
 			obj.Size = headMeta.Size
 			obj.OrigMtime = headMeta.OrigMtime
+			if headMeta.SegmentID != "" {
+				obj.SegmentID = headMeta.SegmentID
+			}
+			if headMeta.SegmentIndex > 0 {
+				obj.SegmentIndex = headMeta.SegmentIndex
+			}
+			if headMeta.SegmentTotal > 0 {
+				obj.SegmentTotal = headMeta.SegmentTotal
+			}
+			if headMeta.SegmentOffset > 0 || headMeta.SegmentID != "" {
+				obj.SegmentOffset = headMeta.SegmentOffset
+			}
+			if headMeta.TotalSize > 0 {
+				obj.TotalSize = headMeta.TotalSize
+			}
+			if headMeta.TotalSHA256 != "" {
+				obj.TotalSHA256 = headMeta.TotalSHA256
+			}
+			if obj.RelPath == "" && headMeta.RelPath != "" {
+				obj.RelPath = headMeta.RelPath
+			}
 		}
 
-		dlSpeed := newSpeedTracker()
-		verifySpeed := newSpeedTracker()
+		logicalRel := obj.RelPath
+		if parsedRel, parsedIdx, parsedTot, ok := r2.ParseSegmentRelPath(obj.RelPath); ok {
+			logicalRel = parsedRel
+			if obj.SegmentIndex == 0 {
+				obj.SegmentIndex = parsedIdx
+			}
+			if obj.SegmentTotal == 0 {
+				obj.SegmentTotal = parsedTot
+			}
+		}
+
+		segIdx := 0
+		segTot := 0
+		initBytesDone := int64(0)
+		displayTotal := obj.Size
+		if obj.SegmentTotal >= 2 {
+			segIdx = obj.SegmentIndex
+			segTot = obj.SegmentTotal
+			initBytesDone = obj.SegmentOffset
+			if obj.TotalSize > 0 {
+				displayTotal = obj.TotalSize
+			}
+		}
+
+		dlSpeed := newSpeedTrackerAt(initBytesDone)
+		verifySpeed := newSpeedTrackerAt(initBytesDone)
 
 		e.updateTaskProgress(taskID, func(p *TaskProgress) {
 			p.Active = true
 			p.Role = config.RoleDownloader
 			p.Phase = PhaseDownloading
-			p.CurrentFile = obj.RelPath
-			p.BytesDone = 0
-			p.BytesTotal = obj.Size
+			p.CurrentFile = logicalRel
+			p.BytesDone = initBytesDone
+			p.BytesTotal = displayTotal
 			p.SpeedBPS = 0
 			p.QueueCompleted = idx
 			p.QueueTotal = total
 			p.QueueRemaining = remaining
-			p.Message = "正在分块下载中转文件..."
+			p.SegmentIndex = segIdx
+			p.SegmentTotal = segTot
+			p.UploadThreads = 0
+			if segTot >= 2 {
+				p.Message = fmt.Sprintf("正在下载分段 %d/%d 并原位拼接...", segIdx, segTot)
+			} else {
+				p.Message = "正在分块下载中转文件..."
+			}
 		})
 
-		_, dlErr := tm.DownloadAndCleanup(taskCtx, obj, cfg.SyncDir, func(ev r2.ProgressEvent) {
+		res, dlErr := tm.DownloadObjectAndCleanup(taskCtx, obj, cfg.SyncDir, func(ev r2.ProgressEvent) {
+			// DownloadObjectAndCleanup already emits whole-file cumulative bytes for segmented objects.
+			done := ev.BytesDone
+			tot := ev.BytesTotal
+			if tot <= 0 {
+				tot = displayTotal
+			}
 			if ev.Stage == "verifying" {
-				bps := verifySpeed.Observe(ev.BytesDone)
+				bps := verifySpeed.Observe(done)
 				e.updateTaskProgress(taskID, func(p *TaskProgress) {
 					p.Phase = PhaseVerifyingCleaning
-					p.CurrentFile = obj.RelPath
-					p.BytesDone = ev.BytesDone
-					p.BytesTotal = ev.BytesTotal
+					p.CurrentFile = logicalRel
+					p.BytesDone = done
+					p.BytesTotal = tot
 					p.SpeedBPS = bps
-					p.Message = "正在执行 SHA-256 完整性校验并清理 R2 对象..."
+					p.SegmentIndex = segIdx
+					p.SegmentTotal = segTot
+					p.UploadThreads = 0
+					if segTot >= 2 {
+						p.Message = fmt.Sprintf("正在校验分段 %d/%d 并清理 R2 对象...", segIdx, segTot)
+					} else {
+						p.Message = "正在执行 SHA-256 完整性校验并清理 R2 对象..."
+					}
 				})
 				return
 			}
-			bps := dlSpeed.Observe(ev.BytesDone)
+			bps := dlSpeed.Observe(done)
 			e.updateTaskProgress(taskID, func(p *TaskProgress) {
 				p.Phase = PhaseDownloading
-				p.CurrentFile = obj.RelPath
-				p.BytesDone = ev.BytesDone
-				p.BytesTotal = ev.BytesTotal
+				p.CurrentFile = logicalRel
+				p.BytesDone = done
+				p.BytesTotal = tot
 				p.SpeedBPS = bps
+				p.SegmentIndex = segIdx
+				p.SegmentTotal = segTot
+				p.UploadThreads = 0
 			})
 		})
 		if dlErr != nil {
@@ -1226,11 +1744,23 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 			return dlErr
 		}
 
-		if e.store != nil {
+		if res.Finalized && e.store != nil {
+			histRel := res.LogicalRelPath
+			if histRel == "" {
+				histRel = logicalRel
+			}
+			histSize := res.FinalSize
+			if histSize == 0 {
+				histSize = displayTotal
+			}
+			histSHA := strings.ToLower(strings.TrimSpace(res.FinalSHA256))
+			if histSHA == "" {
+				histSHA = strings.ToLower(strings.TrimSpace(obj.SHA256))
+			}
 			if err := e.store.AddDownloadHistory(state.DownloadRecord{
-				RelPath:     obj.RelPath,
-				Size:        obj.Size,
-				SHA256:      strings.ToLower(strings.TrimSpace(obj.SHA256)),
+				RelPath:     histRel,
+				Size:        histSize,
+				SHA256:      histSHA,
 				CompletedAt: time.Now().Unix(),
 			}); err != nil {
 				e.failTask(taskID, config.RoleDownloader, err)
@@ -1243,8 +1773,12 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 			return err
 		}
 
-		lastFile = obj.RelPath
-		lastSize = obj.Size
+		lastFile = logicalRel
+		if res.Finalized {
+			lastSize = res.FinalSize
+		} else {
+			lastSize = displayTotal
+		}
 		e.emitFilesChanged()
 	}
 
@@ -1263,6 +1797,9 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 		p.QueueCompleted = total
 		p.QueueTotal = total
 		p.QueueRemaining = 0
+		p.SegmentIndex = 0
+		p.SegmentTotal = 0
+		p.UploadThreads = 0
 		p.Message = "已接收校验并从 R2 清理中转文件"
 	})
 	return nil
@@ -1298,7 +1835,7 @@ func (e *Engine) buildClients(cfg config.Config) (r2.RawS3API, *r2.TransferManag
 		raw = created
 	}
 
-	tm := r2.NewTransferManager(raw, partSize, func(classA, classB int64) {
+	tm := r2.NewTransferManagerWithConcurrency(raw, partSize, norm.UploadConcurrency, func(classA, classB int64) {
 		if store != nil && (classA > 0 || classB > 0) {
 			utcMonth := time.Now().UTC().Format("2006-01")
 			_, _ = store.AddOps(utcMonth, classA, classB)
@@ -1501,6 +2038,9 @@ func (e *Engine) popNextUploadOrFinish(taskID uint64, syncDir, lastFile string, 
 		e.progress.QueueCompleted = e.batchCompleted
 		e.progress.QueueTotal = e.batchTotal
 		e.progress.QueueRemaining = 0
+		e.progress.SegmentIndex = 0
+		e.progress.SegmentTotal = 0
+		e.progress.UploadThreads = 0
 		e.progress.Message = "全部同步接力任务已完成"
 		e.progress.LastError = ""
 		cp := e.progress
@@ -1592,7 +2132,41 @@ func rawCacheKey(cfg config.Config) string {
 		cfg.AccessKeyID,
 		cfg.SecretAccessKey,
 		cfg.BucketName,
+		strconv.Itoa(cfg.UploadConcurrency),
 	}, "|")
+}
+
+func ceilDivInt64(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	q := a / b
+	if a%b != 0 {
+		q++
+	}
+	return q
+}
+
+func newRelaySessionID() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func verifySourceUnchanged(localPath, relPath string, expectedSize, expectedMtime int64) error {
+	st, err := os.Stat(localPath)
+	if err != nil {
+		return fmt.Errorf("stat source file %q during multi-segment relay: %w", relPath, err)
+	}
+	if st.Size() != expectedSize || st.ModTime().Unix() != expectedMtime {
+		return fmt.Errorf(
+			"source file %q was modified during multi-segment relay (size %d->%d, mtime %d->%d)",
+			relPath, expectedSize, st.Size(), expectedMtime, st.ModTime().Unix(),
+		)
+	}
+	return nil
 }
 
 func sortPendingObjects(objs []r2.ObjectMeta) {
@@ -1616,8 +2190,15 @@ type speedTracker struct {
 }
 
 func newSpeedTracker() *speedTracker {
+	return newSpeedTrackerAt(0)
+}
+
+func newSpeedTrackerAt(initialBytes int64) *speedTracker {
+	if initialBytes < 0 {
+		initialBytes = 0
+	}
 	return &speedTracker{
-		samples: []speedSample{{at: time.Now(), bytes: 0}},
+		samples: []speedSample{{at: time.Now(), bytes: initialBytes}},
 	}
 }
 

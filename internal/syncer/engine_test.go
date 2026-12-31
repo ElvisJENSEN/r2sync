@@ -57,8 +57,63 @@ type testFakeS3 struct {
 	headByKey            map[string]int
 	deleteByKey          map[string]int
 
+	maxRelayBytes int64
+	maxAllBytes   int64
+
 	putSingleHook func(ctx context.Context, key string) error
 	getRangeHook  func(ctx context.Context, key string) error
+}
+
+func (f *testFakeS3) recordStoredBytesLocked() {
+	var relayBytes, allBytes int64
+	for k, obj := range f.objects {
+		sz := obj.size()
+		allBytes += sz
+		if strings.HasPrefix(k, "sync-relay/files/") {
+			relayBytes += sz
+		}
+	}
+	if relayBytes > f.maxRelayBytes {
+		f.maxRelayBytes = relayBytes
+	}
+	if allBytes > f.maxAllBytes {
+		f.maxAllBytes = allBytes
+	}
+}
+
+func (f *testFakeS3) peakStoredBytes() (relayBytes, allBytes int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxRelayBytes, f.maxAllBytes
+}
+
+func populateFakeSegmentMeta(meta *r2.ObjectMeta, rawMeta map[string]string) {
+	if logicalRel, segIdx, segTot, ok := r2.ParseSegmentRelPath(meta.RelPath); ok {
+		meta.RelPath = logicalRel
+		meta.SegmentIndex = segIdx
+		meta.SegmentTotal = segTot
+	}
+	if len(rawMeta) == 0 {
+		return
+	}
+	if v := strings.TrimSpace(rawMeta["seg-id"]); v != "" {
+		meta.SegmentID = v
+	}
+	if parsed, err := strconv.Atoi(strings.TrimSpace(rawMeta["seg-index"])); err == nil && parsed > 0 {
+		meta.SegmentIndex = parsed
+	}
+	if parsed, err := strconv.Atoi(strings.TrimSpace(rawMeta["seg-total"])); err == nil && parsed > 0 {
+		meta.SegmentTotal = parsed
+	}
+	if parsed, err := strconv.ParseInt(strings.TrimSpace(rawMeta["seg-offset"]), 10, 64); err == nil && parsed >= 0 {
+		meta.SegmentOffset = parsed
+	}
+	if parsed, err := strconv.ParseInt(strings.TrimSpace(rawMeta["total-size"]), 10, 64); err == nil && parsed >= 0 {
+		meta.TotalSize = parsed
+	}
+	if v := strings.ToLower(strings.TrimSpace(rawMeta["total-sha256"])); v != "" {
+		meta.TotalSHA256 = v
+	}
 }
 
 func newTestFakeS3() *testFakeS3 {
@@ -175,6 +230,7 @@ func (f *testFakeS3) PutSingle(ctx context.Context, key string, body io.Reader, 
 		etag:         hex.EncodeToString(sum[:8]),
 		lastModified: time.Now().UTC(),
 	}
+	f.recordStoredBytesLocked()
 	return nil
 }
 
@@ -250,6 +306,7 @@ func (f *testFakeS3) CompleteMultipart(ctx context.Context, key, uploadID string
 		lastModified: time.Now().UTC(),
 	}
 	delete(f.multiparts, uploadID)
+	f.recordStoredBytesLocked()
 	return nil
 }
 
@@ -328,14 +385,17 @@ func (f *testFakeS3) HeadObject(ctx context.Context, key string) (r2.ObjectMeta,
 		return r2.ObjectMeta{}, false, nil
 	}
 	mtime, _ := strconv.ParseInt(obj.metadata["mtime"], 10, 64)
-	return r2.ObjectMeta{
+	meta := r2.ObjectMeta{
 		Key:          key,
+		RelPath:      strings.TrimPrefix(key, "sync-relay/files/"),
 		Size:         obj.size(),
 		SHA256:       obj.metadata["sha256"],
 		OrigMtime:    mtime,
 		LastModified: obj.lastModified,
 		ETag:         obj.etag,
-	}, true, nil
+	}
+	populateFakeSegmentMeta(&meta, obj.metadata)
+	return meta, true, nil
 }
 
 func (f *testFakeS3) ListObjects(ctx context.Context, prefix string) ([]r2.ObjectMeta, int64, error) {
@@ -358,13 +418,15 @@ func (f *testFakeS3) ListObjects(ctx context.Context, prefix string) ([]r2.Objec
 		if prefix != "" {
 			rel = strings.TrimPrefix(k, prefix)
 		}
-		out = append(out, r2.ObjectMeta{
+		meta := r2.ObjectMeta{
 			Key:          k,
 			RelPath:      rel,
 			Size:         obj.size(),
 			LastModified: obj.lastModified,
 			ETag:         obj.etag,
-		})
+		}
+		populateFakeSegmentMeta(&meta, nil)
+		out = append(out, meta)
 	}
 	return out, 1, nil
 }
@@ -1595,6 +1657,376 @@ func TestTerminalCallbacksImmediateReEnqueueAndFencedCircuitBreaker(t *testing.T
 		}
 		if !persisted.AutoUpload || persisted.BucketName != "clean-bucket-b" {
 			t.Fatalf("stale task clobbered persisted config: %+v", persisted)
+		}
+	})
+}
+
+func makePatternBytes(size int) []byte {
+	out := make([]byte, size)
+	for i := range out {
+		out[i] = byte((i*31 + 17) % 251)
+	}
+	return out
+}
+
+func TestEngineOversizedFileMultiSegmentEndToEndRelay(t *testing.T) {
+	if !IsIgnoredFileName("big.bin.r2seg.000001_of_000003") {
+		t.Fatalf("expected IsIgnoredFileName to ignore segment temp suffix")
+	}
+
+	baseDir := t.TempDir()
+	upDir := filepath.Join(baseDir, "up")
+	downDir := filepath.Join(baseDir, "down")
+	if err := os.MkdirAll(upDir, 0o755); err != nil {
+		t.Fatalf("mkdir upDir: %v", err)
+	}
+	if err := os.MkdirAll(downDir, 0o755); err != nil {
+		t.Fatalf("mkdir downDir: %v", err)
+	}
+
+	// Local leftover segment artifact must be ignored by scanner.
+	if err := os.WriteFile(filepath.Join(upDir, "leftover.bin.r2seg.000001_of_000002"), []byte("ignore"), 0o644); err != nil {
+		t.Fatalf("write leftover segment: %v", err)
+	}
+
+	payload := makePatternBytes(6000)
+	origPath := filepath.Join(upDir, "big.bin")
+	if err := os.WriteFile(origPath, payload, 0o644); err != nil {
+		t.Fatalf("write big.bin: %v", err)
+	}
+	wantSum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(wantSum[:])
+
+	upStore, err := state.NewStore(filepath.Join(baseDir, "up-state.json"))
+	if err != nil {
+		t.Fatalf("new upStore: %v", err)
+	}
+	downStore, err := state.NewStore(filepath.Join(baseDir, "down-state.json"))
+	if err != nil {
+		t.Fatalf("new downStore: %v", err)
+	}
+
+	fakeS3 := newTestFakeS3()
+	factory := func(config.Config) (r2.RawS3API, error) { return fakeS3, nil }
+
+	upCfg := makeTestConfig(config.RoleUploader, upDir, false, false)
+	upCfg.UploadConcurrency = 6
+	downCfg := makeTestConfig(config.RoleDownloader, downDir, false, true)
+
+	opts := fastTestOptions()
+	opts.PartSize = 1024
+	opts.SegmentSize = 2500
+	opts.DownloadPollInterval = 25 * time.Millisecond
+
+	var (
+		progMu    sync.Mutex
+		upProgs   []TaskProgress
+		downProgs []TaskProgress
+	)
+
+	uploader := NewEngineWithOptions(
+		filepath.Join(baseDir, "up-cfg.json"),
+		upCfg,
+		upStore,
+		factory,
+		nil,
+		EngineCallbacks{
+			OnProgress: func(p TaskProgress) {
+				progMu.Lock()
+				upProgs = append(upProgs, p)
+				progMu.Unlock()
+			},
+		},
+		opts,
+	)
+	defer func() { _ = uploader.Close() }()
+
+	downloader := NewEngineWithOptions(
+		filepath.Join(baseDir, "down-cfg.json"),
+		downCfg,
+		downStore,
+		factory,
+		nil,
+		EngineCallbacks{
+			OnProgress: func(p TaskProgress) {
+				progMu.Lock()
+				downProgs = append(downProgs, p)
+				progMu.Unlock()
+			},
+		},
+		opts,
+	)
+	defer func() { _ = downloader.Close() }()
+
+	items, err := uploader.ScanLocalFiles()
+	if err != nil {
+		t.Fatalf("ScanLocalFiles: %v", err)
+	}
+	if len(items) != 1 || items[0].RelPath != "big.bin" {
+		t.Fatalf("expected only big.bin in scan (ignoring .r2seg.), got %+v", items)
+	}
+
+	if err := uploader.EnqueueUploads([]string{"big.bin"}); err != nil {
+		t.Fatalf("EnqueueUploads(big.bin): %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "3-segment relay completed end-to-end", func() bool {
+		rec, ok := upStore.GetFile(upDir, "big.bin")
+		prog := uploader.CurrentProgress()
+		return ok && rec.Status == state.StatusSynced && !prog.Active && prog.Phase == PhaseCompleted
+	})
+
+	// Verify peak R2 storage never exceeded 1 segment (2500 B + small ledger JSON).
+	peakRelay, peakAll := fakeS3.peakStoredBytes()
+	if peakRelay > 2500 {
+		t.Fatalf("R2 relay bytes exceeded single segment cap 2500 B: peak=%d", peakRelay)
+	}
+	if peakAll > 2500+1024 {
+		t.Fatalf("R2 total bytes exceeded single segment + ledger JSON: peak=%d", peakAll)
+	}
+	if keys := fakeS3.relayObjectKeys("sync-relay/files/"); len(keys) != 0 {
+		t.Fatalf("expected all relay segments cleaned from R2, remaining: %v", keys)
+	}
+
+	// Verify each segment uploaded exactly once.
+	for i := 1; i <= 3; i++ {
+		key := "sync-relay/files/" + r2.FormatSegmentRelPath("big.bin", i, 3)
+		if got := fakeS3.uploadCountForKey(key); got != 1 {
+			t.Fatalf("expected segment %d uploaded once, got %d (%s)", i, got, key)
+		}
+	}
+
+	// Verify assembled local file and single DownloadRecord.
+	gotBytes, err := os.ReadFile(filepath.Join(downDir, "big.bin"))
+	if err != nil {
+		t.Fatalf("read downloaded big.bin: %v", err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("downloaded big.bin mismatch: got %d B, want %d B", len(gotBytes), len(payload))
+	}
+	history := downStore.ListDownloadHistory(10)
+	if len(history) != 1 {
+		t.Fatalf("expected exactly 1 DownloadRecord for 3-segment file, got %d: %+v", len(history), history)
+	}
+	if history[0].RelPath != "big.bin" || history[0].Size != 6000 || history[0].SHA256 != wantSHA {
+		t.Fatalf("unexpected DownloadRecord: %+v (want rel=big.bin size=6000 sha=%s)", history[0], wantSHA)
+	}
+
+	// Verify emitted TaskProgress snapshots report SegmentIndex 1..3, SegmentTotal==3, UploadThreads==6, BytesTotal==6000.
+	progMu.Lock()
+	capturedUp := append([]TaskProgress(nil), upProgs...)
+	capturedDown := append([]TaskProgress(nil), downProgs...)
+	progMu.Unlock()
+
+	seenUpSegs := make(map[int]bool)
+	for _, p := range capturedUp {
+		if p.Phase == PhaseUploading || p.Phase == PhaseWaitingRemote {
+			if p.SegmentTotal != 3 || p.UploadThreads != 6 || p.BytesTotal != 6000 {
+				t.Fatalf("unexpected uploader TaskProgress during segmented relay: %+v", p)
+			}
+			seenUpSegs[p.SegmentIndex] = true
+		}
+	}
+	for i := 1; i <= 3; i++ {
+		if !seenUpSegs[i] {
+			t.Fatalf("uploader TaskProgress never emitted SegmentIndex=%d (seen=%v)", i, seenUpSegs)
+		}
+	}
+
+	seenDownSegs := make(map[int]bool)
+	for _, p := range capturedDown {
+		if p.Phase == PhaseDownloading || p.Phase == PhaseVerifyingCleaning {
+			if p.SegmentTotal != 3 || p.BytesTotal != 6000 {
+				t.Fatalf("unexpected downloader TaskProgress during segmented relay: %+v", p)
+			}
+			seenDownSegs[p.SegmentIndex] = true
+		}
+	}
+	for i := 1; i <= 3; i++ {
+		if !seenDownSegs[i] {
+			t.Fatalf("downloader TaskProgress never emitted SegmentIndex=%d (seen=%v)", i, seenDownSegs)
+		}
+	}
+}
+
+func TestEngineMultiSegmentResumeAndSourceModifiedGuard(t *testing.T) {
+	t.Run("crash_resume_from_waiting_remote_segment_1", func(t *testing.T) {
+		baseDir := t.TempDir()
+		upDir := filepath.Join(baseDir, "up")
+		downDir := filepath.Join(baseDir, "down")
+		if err := os.MkdirAll(upDir, 0o755); err != nil {
+			t.Fatalf("mkdir upDir: %v", err)
+		}
+		if err := os.MkdirAll(downDir, 0o755); err != nil {
+			t.Fatalf("mkdir downDir: %v", err)
+		}
+
+		payload := makePatternBytes(6000)
+		if err := os.WriteFile(filepath.Join(upDir, "resume.bin"), payload, 0o644); err != nil {
+			t.Fatalf("write resume.bin: %v", err)
+		}
+
+		upStorePath := filepath.Join(baseDir, "up-state.json")
+		upStore1, err := state.NewStore(upStorePath)
+		if err != nil {
+			t.Fatalf("new upStore1: %v", err)
+		}
+		downStore, err := state.NewStore(filepath.Join(baseDir, "down-state.json"))
+		if err != nil {
+			t.Fatalf("new downStore: %v", err)
+		}
+
+		fakeS3 := newTestFakeS3()
+		factory := func(config.Config) (r2.RawS3API, error) { return fakeS3, nil }
+
+		opts := fastTestOptions()
+		opts.PartSize = 1024
+		opts.SegmentSize = 2500
+
+		upCfg := makeTestConfig(config.RoleUploader, upDir, false, false)
+		upCfg.UploadConcurrency = 4
+		downCfg := makeTestConfig(config.RoleDownloader, downDir, false, false)
+
+		seg1Key := "sync-relay/files/" + r2.FormatSegmentRelPath("resume.bin", 1, 3)
+		seg2Key := "sync-relay/files/" + r2.FormatSegmentRelPath("resume.bin", 2, 3)
+		seg3Key := "sync-relay/files/" + r2.FormatSegmentRelPath("resume.bin", 3, 3)
+
+		uploader1 := NewEngineWithOptions(filepath.Join(baseDir, "up-cfg.json"), upCfg, upStore1, factory, nil, EngineCallbacks{}, opts)
+		downloader := NewEngineWithOptions(filepath.Join(baseDir, "down-cfg.json"), downCfg, downStore, factory, nil, EngineCallbacks{}, opts)
+		defer func() { _ = downloader.Close() }()
+
+		if err := uploader1.EnqueueUploads([]string{"resume.bin"}); err != nil {
+			t.Fatalf("EnqueueUploads(resume.bin): %v", err)
+		}
+		waitForCondition(t, 3*time.Second, "segment 1/3 uploaded and waiting_remote", func() bool {
+			rec, ok := upStore1.GetFile(upDir, "resume.bin")
+			return ok && rec.Status == state.StatusWaitingRemote && rec.SegmentIndex == 1 && rec.SegmentTotal == 3 && fakeS3.hasObject(seg1Key)
+		})
+
+		// Simulate crash/shutdown of uploader while segment 1/3 waits on R2.
+		if err := uploader1.Close(); err != nil {
+			t.Fatalf("close uploader1: %v", err)
+		}
+
+		// Downloader pulls and deletes segment 1/3 while uploader is offline.
+		if err := downloader.TriggerDownloadCheck(context.Background()); err != nil {
+			t.Fatalf("downloader pull segment 1: %v", err)
+		}
+		if fakeS3.hasObject(seg1Key) {
+			t.Fatalf("expected segment 1 deleted from R2")
+		}
+
+		// Reload state store from disk and start a brand-new uploader Engine.
+		upStore2, err := state.NewStore(upStorePath)
+		if err != nil {
+			t.Fatalf("reload upStore2: %v", err)
+		}
+		uploader2 := NewEngineWithOptions(filepath.Join(baseDir, "up-cfg.json"), upCfg, upStore2, factory, nil, EngineCallbacks{}, opts)
+		defer func() { _ = uploader2.Close() }()
+
+		// Uploader 2 must detect segment 1/3 disappeared, NOT mark synced, and upload segment 2/3.
+		waitForCondition(t, 3*time.Second, "uploader2 resumed and uploaded segment 2/3", func() bool {
+			rec, ok := upStore2.GetFile(upDir, "resume.bin")
+			return ok && rec.Status == state.StatusWaitingRemote && rec.SegmentIndex == 2 && rec.SegmentTotal == 3 && fakeS3.hasObject(seg2Key)
+		})
+		if got := fakeS3.uploadCountForKey(seg1Key); got != 1 {
+			t.Fatalf("segment 1 must not be re-uploaded on resume, got %d uploads", got)
+		}
+
+		// Downloader pulls segment 2/3.
+		if err := downloader.TriggerDownloadCheck(context.Background()); err != nil {
+			t.Fatalf("downloader pull segment 2: %v", err)
+		}
+
+		// Uploader 2 uploads segment 3/3.
+		waitForCondition(t, 3*time.Second, "uploader2 uploaded segment 3/3", func() bool {
+			rec, ok := upStore2.GetFile(upDir, "resume.bin")
+			return ok && rec.Status == state.StatusWaitingRemote && rec.SegmentIndex == 3 && rec.SegmentTotal == 3 && fakeS3.hasObject(seg3Key)
+		})
+
+		// Downloader pulls segment 3/3 and finalizes file.
+		if err := downloader.TriggerDownloadCheck(context.Background()); err != nil {
+			t.Fatalf("downloader pull segment 3: %v", err)
+		}
+
+		waitForCondition(t, 3*time.Second, "resume.bin finalized and marked synced", func() bool {
+			rec, ok := upStore2.GetFile(upDir, "resume.bin")
+			return ok && rec.Status == state.StatusSynced && !uploader2.CurrentProgress().Active
+		})
+
+		gotBytes, err := os.ReadFile(filepath.Join(downDir, "resume.bin"))
+		if err != nil || !bytes.Equal(gotBytes, payload) {
+			t.Fatalf("resumed download payload mismatch: err=%v len=%d", err, len(gotBytes))
+		}
+		if history := downStore.ListDownloadHistory(10); len(history) != 1 || history[0].Size != 6000 {
+			t.Fatalf("expected 1 DownloadRecord(size=6000), got %+v", history)
+		}
+	})
+
+	t.Run("source_modified_mid_relay_aborts_before_segment_2", func(t *testing.T) {
+		baseDir := t.TempDir()
+		upDir := filepath.Join(baseDir, "up")
+		if err := os.MkdirAll(upDir, 0o755); err != nil {
+			t.Fatalf("mkdir upDir: %v", err)
+		}
+
+		origPath := filepath.Join(upDir, "mutating.bin")
+		if err := os.WriteFile(origPath, makePatternBytes(6000), 0o644); err != nil {
+			t.Fatalf("write mutating.bin: %v", err)
+		}
+
+		upStore, err := state.NewStore(filepath.Join(baseDir, "up-state.json"))
+		if err != nil {
+			t.Fatalf("new upStore: %v", err)
+		}
+
+		fakeS3 := newTestFakeS3()
+		opts := fastTestOptions()
+		opts.PartSize = 1024
+		opts.SegmentSize = 2500
+
+		seg1Key := "sync-relay/files/" + r2.FormatSegmentRelPath("mutating.bin", 1, 3)
+		seg2Key := "sync-relay/files/" + r2.FormatSegmentRelPath("mutating.bin", 2, 3)
+
+		uploader := NewEngineWithOptions(
+			filepath.Join(baseDir, "up-cfg.json"),
+			makeTestConfig(config.RoleUploader, upDir, false, false),
+			upStore,
+			func(config.Config) (r2.RawS3API, error) { return fakeS3, nil },
+			nil,
+			EngineCallbacks{},
+			opts,
+		)
+		defer func() { _ = uploader.Close() }()
+
+		if err := uploader.EnqueueUploads([]string{"mutating.bin"}); err != nil {
+			t.Fatalf("EnqueueUploads(mutating.bin): %v", err)
+		}
+
+		waitForCondition(t, 3*time.Second, "segment 1/3 uploaded and waiting_remote", func() bool {
+			return uploader.CurrentProgress().Phase == PhaseWaitingRemote && fakeS3.hasObject(seg1Key)
+		})
+
+		// Mutate local source file before segment 2/3 begins.
+		if err := os.WriteFile(origPath, makePatternBytes(6010), 0o644); err != nil {
+			t.Fatalf("modify mutating.bin: %v", err)
+		}
+
+		// Simulate downloader deleting segment 1/3 so uploader attempts to advance to segment 2/3.
+		if err := fakeS3.DeleteObject(context.Background(), seg1Key); err != nil {
+			t.Fatalf("delete seg1: %v", err)
+		}
+
+		waitForCondition(t, 3*time.Second, "uploader transitions to PhaseError on source modification", func() bool {
+			prog := uploader.CurrentProgress()
+			return !prog.Active && prog.Phase == PhaseError && prog.LastError != ""
+		})
+
+		if got := fakeS3.uploadCountForKey(seg2Key); got != 0 {
+			t.Fatalf("expected 0 uploads for segment 2/3 after source modification, got %d", got)
+		}
+		if rec, ok := upStore.GetFile(upDir, "mutating.bin"); !ok || rec.Status == state.StatusSynced {
+			t.Fatalf("mutating.bin must not be marked synced after mid-relay modification, got ok=%v rec=%+v", ok, rec)
 		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"syncfiles/internal/r2"
 	"syncfiles/internal/state"
 )
 
@@ -50,6 +51,9 @@ func IsIgnoredFileName(name string) bool {
 		return true
 	}
 	if strings.HasPrefix(lower, ".r2sync-cfg-") || strings.HasPrefix(lower, ".r2sync-state-") {
+		return true
+	}
+	if _, _, _, ok := r2.ParseSegmentRelPath(base); ok {
 		return true
 	}
 	return false
