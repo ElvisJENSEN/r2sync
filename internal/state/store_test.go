@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,5 +177,98 @@ func TestStoreDownloadHistoryAndDefaultPath(t *testing.T) {
 	all := reloaded.ListDownloadHistory(0)
 	if len(all) != 3 || all[2].RelPath != "batch/first.bin" {
 		t.Fatalf("expected all 3 normalized download records on reload, got %+v", all)
+	}
+}
+
+func TestStoreMultiSegmentRecordPersistence(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "state.json")
+	syncRoot := filepath.Join(tmpDir, "uploads")
+
+	store, err := NewStore(storePath)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+
+	const sessionID = "abcd1234-25000000000-1700000000"
+	segRec := FileRecord{
+		RelPath:         "videos/big.mov",
+		Status:          StatusWaitingRemote,
+		SyncedSize:      25_000_000_000,
+		SyncedMtime:     1700000000,
+		SHA256:          "seg2sha256",
+		RemoteKey:       "sync-relay/files/videos/big.mov.r2seg.002of004",
+		SegmentIndex:    2,
+		SegmentTotal:    4,
+		SegmentBaseSize: 8_000_000_000,
+		SessionID:       sessionID,
+		UpdatedAt:       1700000100,
+	}
+	if err := store.UpsertFile(syncRoot, segRec); err != nil {
+		t.Fatalf("UpsertFile segment record failed: %v", err)
+	}
+
+	// Verify exact JSON keys persisted.
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("ReadFile state.json failed: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("Unmarshal state.json failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"segmentIndex": 2`) ||
+		!strings.Contains(string(raw), `"segmentTotal": 4`) ||
+		!strings.Contains(string(raw), `"segmentBaseSize": 8000000000`) ||
+		!strings.Contains(string(raw), `"sessionId": "`+sessionID+`"`) {
+		t.Fatalf("expected camelCase segment JSON fields in state.json, got:\n%s", string(raw))
+	}
+
+	reloaded, err := NewStore(storePath)
+	if err != nil {
+		t.Fatalf("NewStore reload failed: %v", err)
+	}
+	got, ok := reloaded.GetFile(syncRoot, "videos/big.mov")
+	if !ok {
+		t.Fatalf("expected reloaded segment record to exist")
+	}
+	if got != segRec {
+		t.Fatalf("reloaded segment record mismatch:\ngot:  %+v\nwant: %+v", got, segRec)
+	}
+
+	// Transition to StatusSynced with zeroed segment fields clears persisted cursor and omits keys.
+	cleared := FileRecord{
+		RelPath:     "videos/big.mov",
+		Status:      StatusSynced,
+		SyncedSize:  25_000_000_000,
+		SyncedMtime: 1700000000,
+		SHA256:      "fullsha256",
+		RemoteKey:   "",
+		UpdatedAt:   1700000200,
+	}
+	if err := reloaded.UpsertFile(syncRoot, cleared); err != nil {
+		t.Fatalf("UpsertFile cleared synced record failed: %v", err)
+	}
+
+	rawAfter, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("ReadFile state.json after clear failed: %v", err)
+	}
+	for _, omittedKey := range []string{`"segmentIndex"`, `"segmentTotal"`, `"segmentBaseSize"`, `"sessionId"`} {
+		if strings.Contains(string(rawAfter), omittedKey) {
+			t.Errorf("expected %s to be omitted after clearing segment fields, got:\n%s", omittedKey, string(rawAfter))
+		}
+	}
+
+	finalStore, err := NewStore(storePath)
+	if err != nil {
+		t.Fatalf("NewStore final reload failed: %v", err)
+	}
+	gotCleared, ok := finalStore.GetFile(syncRoot, "videos/big.mov")
+	if !ok || gotCleared != cleared {
+		t.Fatalf("final cleared record mismatch: ok=%v got=%+v want=%+v", ok, gotCleared, cleared)
+	}
+	if len(finalStore.ListWaitingRemote(syncRoot)) != 0 {
+		t.Fatalf("expected no waiting_remote records after final sync")
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"syncfiles/internal/version"
 )
 
 // Role identifies whether the current desktop instance sends or receives relay files.
@@ -20,24 +22,41 @@ const (
 
 	defaultPrefix          = "sync-relay/"
 	defaultPollIntervalSec = 60
+
+	DefaultUploadConcurrency = 8
+	MinUploadConcurrency     = 1
+	MaxUploadConcurrency     = 16
 )
 
 // Config holds persisted user settings and Cloudflare R2 credentials.
 type Config struct {
-	Role            Role   `json:"role"`
-	SyncDir         string `json:"syncDir"`
-	AccountID       string `json:"accountId"`
-	AccessKeyID     string `json:"accessKeyId"`
-	SecretAccessKey string `json:"secretAccessKey"`
-	BucketName      string `json:"bucketName"`
-	Prefix          string `json:"prefix"`
-	CFAPIToken      string `json:"cfApiToken"`
-	AutoUpload      bool   `json:"autoUpload"`
-	AutoDownload    bool   `json:"autoDownload"`
-	PollIntervalSec int    `json:"pollIntervalSec"`
+	Role              Role   `json:"role"`
+	SyncDir           string `json:"syncDir"`
+	AccountID         string `json:"accountId"`
+	AccessKeyID       string `json:"accessKeyId"`
+	SecretAccessKey   string `json:"secretAccessKey"`
+	BucketName        string `json:"bucketName"`
+	Prefix            string `json:"prefix"`
+	CFAPIToken        string `json:"cfApiToken"`
+	AutoUpload        bool   `json:"autoUpload"`
+	AutoDownload      bool   `json:"autoDownload"`
+	PollIntervalSec   int    `json:"pollIntervalSec"`
+	UploadConcurrency int    `json:"uploadConcurrency"`
+	AutoUpdate        bool   `json:"autoUpdate"`
+	GitHubRepo        string `json:"githubRepo"`
 }
 
 var configMu sync.RWMutex
+
+// DefaultConfig returns the normalized default configuration for fresh installs
+// and v1.0 config migration.
+func DefaultConfig() Config {
+	return (Config{
+		AutoUpdate:        true,
+		UploadConcurrency: DefaultUploadConcurrency,
+		GitHubRepo:        version.DefaultGitHubRepo,
+	}).Normalized()
+}
 
 // DefaultConfigPath returns the OS-standard user configuration file path for r2sync.
 func DefaultConfigPath() (string, error) {
@@ -80,6 +99,14 @@ func (c Config) Normalized() Config {
 		c.PollIntervalSec = defaultPollIntervalSec
 	}
 
+	if c.UploadConcurrency < MinUploadConcurrency {
+		c.UploadConcurrency = DefaultUploadConcurrency
+	} else if c.UploadConcurrency > MaxUploadConcurrency {
+		c.UploadConcurrency = MaxUploadConcurrency
+	}
+
+	c.GitHubRepo = version.NormalizeGitHubRepo(c.GitHubRepo)
+
 	return c
 }
 
@@ -116,12 +143,12 @@ func Load(path string) (Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return (Config{}).Normalized(), nil
+			return DefaultConfig(), nil
 		}
 		return Config{}, fmt.Errorf("read config %q: %w", path, err)
 	}
 
-	var cfg Config
+	cfg := DefaultConfig()
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config %q: %w", path, err)
 	}

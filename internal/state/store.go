@@ -23,13 +23,17 @@ const (
 
 // FileRecord stores synchronization state for a single relative file path under a sync root.
 type FileRecord struct {
-	RelPath     string     `json:"relPath"`
-	Status      SyncStatus `json:"status"`
-	SyncedSize  int64      `json:"syncedSize"`
-	SyncedMtime int64      `json:"syncedMtime"`
-	SHA256      string     `json:"sha256"`
-	RemoteKey   string     `json:"remoteKey"`
-	UpdatedAt   int64      `json:"updatedAt"`
+	RelPath         string     `json:"relPath"`
+	Status          SyncStatus `json:"status"`
+	SyncedSize      int64      `json:"syncedSize"`
+	SyncedMtime     int64      `json:"syncedMtime"`
+	SHA256          string     `json:"sha256"`
+	RemoteKey       string     `json:"remoteKey"`
+	SegmentIndex    int        `json:"segmentIndex,omitempty"`
+	SegmentTotal    int        `json:"segmentTotal,omitempty"`
+	SegmentBaseSize int64      `json:"segmentBaseSize,omitempty"`
+	SessionID       string     `json:"sessionId,omitempty"`
+	UpdatedAt       int64      `json:"updatedAt"`
 }
 
 // DownloadRecord records a completed, hash-verified download and R2 cleanup on the downloader side.

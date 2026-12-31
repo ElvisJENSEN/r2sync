@@ -124,6 +124,7 @@ func TestConfigNormalizeAndPersist(t *testing.T) {
 	expectedKeys := []string{
 		"role", "syncDir", "accountId", "accessKeyId", "secretAccessKey",
 		"bucketName", "prefix", "cfApiToken", "autoUpload", "autoDownload", "pollIntervalSec",
+		"uploadConcurrency", "autoUpdate", "githubRepo",
 	}
 	for _, k := range expectedKeys {
 		if _, ok := rawMap[k]; !ok {
@@ -174,5 +175,115 @@ func TestDefaultConfigPath(t *testing.T) {
 	wantSuffix := filepath.Join("r2sync", "config.json")
 	if !strings.HasSuffix(p, wantSuffix) {
 		t.Fatalf("expected DefaultConfigPath %q to end with %q", p, wantSuffix)
+	}
+}
+
+func TestConfigV1MigrationAndExplicitAutoUpdateFalse(t *testing.T) {
+	if DefaultUploadConcurrency != 8 || MinUploadConcurrency != 1 || MaxUploadConcurrency != 16 {
+		t.Fatalf("unexpected concurrency constants: default=%d min=%d max=%d",
+			DefaultUploadConcurrency, MinUploadConcurrency, MaxUploadConcurrency)
+	}
+
+	def := DefaultConfig()
+	if def.UploadConcurrency != 8 || !def.AutoUpdate || def.GitHubRepo != "ElvisJENSEN/r2sync" {
+		t.Fatalf("unexpected DefaultConfig(): %+v", def)
+	}
+
+	empty := (Config{}).Normalized()
+	if empty.UploadConcurrency != 8 || empty.GitHubRepo != "ElvisJENSEN/r2sync" || empty.AutoUpdate {
+		t.Fatalf("unexpected (Config{}).Normalized(): %+v", empty)
+	}
+
+	// Non-existent file returns DefaultConfig() (AutoUpdate == true).
+	tmpDir := t.TempDir()
+	missingPath := filepath.Join(tmpDir, "missing.json")
+	missingCfg, err := Load(missingPath)
+	if err != nil {
+		t.Fatalf("Load missing config returned error: %v", err)
+	}
+	if missingCfg.UploadConcurrency != 8 || !missingCfg.AutoUpdate || missingCfg.GitHubRepo != "ElvisJENSEN/r2sync" {
+		t.Fatalf("unexpected missing-file defaults: %+v", missingCfg)
+	}
+
+	// Raw v1.0 JSON lacking uploadConcurrency, autoUpdate, and githubRepo migrates cleanly.
+	v1Path := filepath.Join(tmpDir, "v1-config.json")
+	v1Raw := `{
+  "role": "uploader",
+  "syncDir": "/tmp/sync",
+  "accountId": "acc-1",
+  "accessKeyId": "ak-1",
+  "secretAccessKey": "sk-1",
+  "bucketName": "bucket-1",
+  "prefix": "relay",
+  "cfApiToken": "tok-1",
+  "autoUpload": true,
+  "autoDownload": false,
+  "pollIntervalSec": 30
+}`
+	if err := os.WriteFile(v1Path, []byte(v1Raw), 0o600); err != nil {
+		t.Fatalf("WriteFile v1 config failed: %v", err)
+	}
+	migrated, err := Load(v1Path)
+	if err != nil {
+		t.Fatalf("Load v1 config failed: %v", err)
+	}
+	if migrated.UploadConcurrency != 8 {
+		t.Fatalf("expected migrated UploadConcurrency 8, got %d", migrated.UploadConcurrency)
+	}
+	if !migrated.AutoUpdate {
+		t.Fatalf("expected migrated AutoUpdate true, got false")
+	}
+	if migrated.GitHubRepo != "ElvisJENSEN/r2sync" {
+		t.Fatalf("expected migrated GitHubRepo %q, got %q", "ElvisJENSEN/r2sync", migrated.GitHubRepo)
+	}
+	if migrated.Prefix != "relay/" || migrated.PollIntervalSec != 30 || !migrated.AutoUpload {
+		t.Fatalf("v1 fields were not preserved: %+v", migrated)
+	}
+
+	// UploadConcurrency clamping/normalization.
+	concurrencyCases := []struct {
+		in   int
+		want int
+	}{
+		{0, 8},
+		{-3, 8},
+		{1, 1},
+		{16, 16},
+		{32, 16},
+	}
+	for _, tc := range concurrencyCases {
+		got := (Config{UploadConcurrency: tc.in}).Normalized().UploadConcurrency
+		if got != tc.want {
+			t.Errorf("UploadConcurrency(%d).Normalized() = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	// Saving explicit AutoUpdate: false preserves false across Normalized() and Load().
+	explicitPath := filepath.Join(tmpDir, "explicit-config.json")
+	explicitCfg := Config{
+		Role:              RoleUploader,
+		SyncDir:           "/tmp/sync",
+		UploadConcurrency: 12,
+		AutoUpdate:        false,
+		GitHubRepo:        "https://github.com/ElvisJENSEN/r2sync",
+	}
+	if explicitCfg.Normalized().AutoUpdate {
+		t.Fatalf("Normalized() overwrote explicit AutoUpdate: false with true")
+	}
+	if err := Save(explicitPath, explicitCfg); err != nil {
+		t.Fatalf("Save explicit config failed: %v", err)
+	}
+	reloaded, err := Load(explicitPath)
+	if err != nil {
+		t.Fatalf("Load explicit config failed: %v", err)
+	}
+	if reloaded.AutoUpdate {
+		t.Fatalf("expected reloaded AutoUpdate false, got true")
+	}
+	if reloaded.UploadConcurrency != 12 {
+		t.Fatalf("expected reloaded UploadConcurrency 12, got %d", reloaded.UploadConcurrency)
+	}
+	if reloaded.GitHubRepo != "ElvisJENSEN/r2sync" {
+		t.Fatalf("expected reloaded GitHubRepo %q, got %q", "ElvisJENSEN/r2sync", reloaded.GitHubRepo)
 	}
 }
