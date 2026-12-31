@@ -78,6 +78,13 @@ jobs:
         run: |
           set -euo pipefail
           LDFLAGS="-X syncfiles/internal/version.Version=${RELEASE_VERSION}"
+          # Capture Go paths before overriding HOME so wails build reuses the restored CI caches.
+          export GOPATH="${GOPATH:-$(go env GOPATH)}"
+          export GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+          export GOMODCACHE="${GOMODCACHE:-$(go env GOMODCACHE)}"
+          echo "    GOPATH:     ${GOPATH}"
+          echo "    GOCACHE:    ${GOCACHE}"
+          echo "    GOMODCACHE: ${GOMODCACHE}"
           BUILD_HOME="$(mktemp -d "${TMPDIR:-/tmp}/r2sync-wails-home.XXXXXX")"
           cleanup() {
             rm -rf "${BUILD_HOME}" 2>/dev/null || true

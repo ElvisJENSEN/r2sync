@@ -18,26 +18,34 @@ is_dir_writable() {
   return 1
 }
 
+# Preserve GOPATH before any HOME isolation so Wails/Go always resolve the real Go workspace.
+if [[ -z "${GOPATH:-}" ]]; then
+  GOPATH="$(go env GOPATH 2>/dev/null || true)"
+fi
+export GOPATH
+
 # Configure GOCACHE cleanly: respect caller override, otherwise verify actual write access (handles macOS sandbox/CI) or fall back to /tmp/go-build.
 if [[ -z "${GOCACHE:-}" ]]; then
   DEFAULT_GOCACHE="$(go env GOCACHE 2>/dev/null || true)"
   if is_dir_writable "$DEFAULT_GOCACHE"; then
-    export GOCACHE="$DEFAULT_GOCACHE"
+    GOCACHE="$DEFAULT_GOCACHE"
   else
-    export GOCACHE="/tmp/go-build"
+    GOCACHE="/tmp/go-build"
   fi
 fi
+export GOCACHE
 mkdir -p "${GOCACHE}" 2>/dev/null || true
 
 # Configure GOMODCACHE cleanly: respect caller override, otherwise fall back to pre-populated /tmp/gomodcache when default cache is read-only or missing project modules.
 if [[ -z "${GOMODCACHE:-}" ]]; then
   DEFAULT_GOMODCACHE="$(go env GOMODCACHE 2>/dev/null || true)"
   if [[ -d "/tmp/gomodcache/github.com" ]] && { ! is_dir_writable "${DEFAULT_GOMODCACHE}/cache/download" || [[ ! -d "${DEFAULT_GOMODCACHE}/github.com/aws/aws-sdk-go-v2@v1.51.2" ]]; }; then
-    export GOMODCACHE="/tmp/gomodcache"
+    GOMODCACHE="/tmp/gomodcache"
   elif [[ -n "$DEFAULT_GOMODCACHE" ]]; then
-    export GOMODCACHE="$DEFAULT_GOMODCACHE"
+    GOMODCACHE="$DEFAULT_GOMODCACHE"
   fi
 fi
+export GOMODCACHE
 
 # Locate Wails v2 CLI in PATH, GOPATH/bin, or /tmp/gobin; install only if absent everywhere.
 resolve_wails() {
