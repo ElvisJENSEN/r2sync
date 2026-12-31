@@ -13,6 +13,7 @@ export interface Config {
   autoDownload: boolean;
   pollIntervalSec: number;
   uploadConcurrency: number;
+  partSizeMb: number;
   autoUpdate: boolean;
   githubRepo: string;
 }
@@ -144,3 +145,7 @@ export const SAFE_STORAGE_LIMIT_BYTES = 9_500_000_000;
 export const SAFE_CLASS_A_LIMIT_OPS = 950_000;
 export const SAFE_CLASS_B_LIMIT_OPS = 9_500_000;
 export const DECIMAL_GB = 1_000_000_000;
+
+export const MIN_PART_SIZE_MB = 5;
+export const MAX_PART_SIZE_MB = 512;
+export const PART_SIZE_PRESETS_MB = [8, 16, 32, 64, 128, 256] as const;

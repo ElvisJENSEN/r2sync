@@ -12,11 +12,20 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { bridge } from '../bridge';
-import type { Config, QuotaSnapshot, UpdateStatus } from '../types';
+import {
+  MAX_PART_SIZE_MB,
+  MIN_PART_SIZE_MB,
+  PART_SIZE_PRESETS_MB,
+  type Config,
+  type QuotaSnapshot,
+  type UpdateStatus,
+} from '../types';
 import { formatDecimalGB, formatOpsWan } from './QuotaMeters';
 import { formatTransferBytes } from './TaskProgressCard';
 
 const CONCURRENCY_OPTIONS = Array.from({ length: 16 }, (_, idx) => idx + 1);
+const PART_SIZE_VALIDATION_ERROR =
+  '自定义分片大小需为 5 ~ 512 MiB 的整数（R2 要求最小 5 MiB）';
 
 function getUpdateStatusSummary(
   status: UpdateStatus,
@@ -97,6 +106,12 @@ export function SettingsModal({
   onApplyUpdate,
 }: SettingsModalProps) {
   const [draft, setDraft] = useState<Config>(initialConfig);
+  const [partSizeMode, setPartSizeMode] = useState<'auto' | 'custom'>(
+    initialConfig.partSizeMb > 0 ? 'custom' : 'auto',
+  );
+  const [customPartSizeInput, setCustomPartSizeInput] = useState<string>(
+    initialConfig.partSizeMb > 0 ? String(initialConfig.partSizeMb) : '64',
+  );
   const [showSecret, setShowSecret] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -110,6 +125,10 @@ export function SettingsModal({
   useEffect(() => {
     if (open) {
       setDraft(initialConfig);
+      setPartSizeMode(initialConfig.partSizeMb > 0 ? 'custom' : 'auto');
+      setCustomPartSizeInput(
+        initialConfig.partSizeMb > 0 ? String(initialConfig.partSizeMb) : '64',
+      );
       setTestResult(null);
       setErrorMsg('');
       setUpdateError('');
@@ -117,6 +136,33 @@ export function SettingsModal({
   }, [open, initialConfig]);
 
   if (!open) return null;
+
+  function resolveDraftWithPartSize(): { cfg: Config; error: string | null } {
+    if (partSizeMode === 'auto') {
+      return {
+        cfg: { ...draft, partSizeMb: 0 },
+        error: null,
+      };
+    }
+
+    const trimmed = customPartSizeInput.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { cfg: draft, error: PART_SIZE_VALIDATION_ERROR };
+    }
+    const val = Number(trimmed);
+    if (
+      !Number.isSafeInteger(val) ||
+      val < MIN_PART_SIZE_MB ||
+      val > MAX_PART_SIZE_MB
+    ) {
+      return { cfg: draft, error: PART_SIZE_VALIDATION_ERROR };
+    }
+
+    return {
+      cfg: { ...draft, partSizeMb: val },
+      error: null,
+    };
+  }
 
   async function handlePickFolder() {
     try {
@@ -130,11 +176,19 @@ export function SettingsModal({
   }
 
   async function handleTest() {
+    const { cfg, error } = resolveDraftWithPartSize();
+    if (error) {
+      setTestResult(null);
+      setErrorMsg(error);
+      return;
+    }
+
+    setDraft(cfg);
     setTesting(true);
     setErrorMsg('');
     setTestResult(null);
     try {
-      const snap = await onTestConnection(draft);
+      const snap = await onTestConnection(cfg);
       setTestResult(snap);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -145,10 +199,17 @@ export function SettingsModal({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    const { cfg, error } = resolveDraftWithPartSize();
+    if (error) {
+      setErrorMsg(error);
+      return;
+    }
+
+    setDraft(cfg);
     setSaving(true);
     setErrorMsg('');
     try {
-      await onSave(draft);
+      await onSave(cfg);
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -436,6 +497,90 @@ export function SettingsModal({
                 ))}
               </select>
             </div>
+          </div>
+
+          {/* Transfer Part Size (Upload / Download) */}
+          <div className="space-y-1.5">
+            <label
+              htmlFor="cfg-part-size-mode"
+              className="block font-medium text-slate-700"
+            >
+              传输分片大小（上传 / 下载）
+            </label>
+            <div className="flex items-center gap-2">
+              <select
+                id="cfg-part-size-mode"
+                aria-label="传输分片模式"
+                value={partSizeMode}
+                onChange={(e) => {
+                  const nextMode = e.target.value as 'auto' | 'custom';
+                  setPartSizeMode(nextMode);
+                  if (nextMode === 'custom') {
+                    setCustomPartSizeInput('64');
+                  } else {
+                    setDraft((p) => ({ ...p, partSizeMb: 0 }));
+                  }
+                  if (errorMsg === PART_SIZE_VALIDATION_ERROR) {
+                    setErrorMsg('');
+                  }
+                }}
+                className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              >
+                <option value="auto">自动（默认 16~64 MiB）</option>
+                <option value="custom">自定义（5~512 MiB）</option>
+              </select>
+
+              {partSizeMode === 'custom' && (
+                <div className="relative w-28 shrink-0">
+                  <input
+                    id="cfg-part-size-custom"
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="自定义分片大小 (MiB)"
+                    value={customPartSizeInput}
+                    onChange={(e) => {
+                      setCustomPartSizeInput(e.target.value);
+                      if (errorMsg === PART_SIZE_VALIDATION_ERROR) {
+                        setErrorMsg('');
+                      }
+                    }}
+                    placeholder="5~512"
+                    className="w-full rounded-md border border-slate-300 py-1.5 pr-9 pl-2.5 font-mono text-xs text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500 tabular-nums"
+                  />
+                  <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center font-mono text-[11px] text-slate-400">
+                    MiB
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {partSizeMode === 'custom' && (
+              <div className="grid grid-cols-6 gap-1">
+                {PART_SIZE_PRESETS_MB.map((preset) => {
+                  const isSelected =
+                    customPartSizeInput.trim() === String(preset);
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setCustomPartSizeInput(String(preset));
+                        if (errorMsg === PART_SIZE_VALIDATION_ERROR) {
+                          setErrorMsg('');
+                        }
+                      }}
+                      className={`rounded border px-1 py-1 font-mono text-[11px] font-medium transition-colors tabular-nums ${
+                        isSelected
+                          ? 'border-sky-500 bg-sky-50 text-sky-700'
+                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      {preset} MiB
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Cloudflare Analytics API Token */}

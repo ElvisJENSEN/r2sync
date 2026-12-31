@@ -48,6 +48,7 @@ function setupBridgeMock(overrides?: {
     autoDownload: false,
     pollIntervalSec: 60,
     uploadConcurrency: 8,
+    partSizeMb: 0,
     autoUpdate: true,
     githubRepo: 'ElvisJENSEN/r2sync',
     ...overrides?.config,
@@ -903,5 +904,146 @@ describe('Compact 500x640 R2 Relay Sync Desktop UI', () => {
       window.runtime = origRuntime;
       windowOpenSpy.mockRestore();
     }
+  });
+
+  it('configures custom transfer part size via presets, free input, and validates 5~512 MiB range', async () => {
+    const user = userEvent.setup();
+    setupBridgeMock({
+      config: {
+        partSizeMb: 0,
+      },
+    });
+
+    const saveConfigSpy = vi.spyOn(bridge, 'saveConfig');
+    const testConnSpy = vi
+      .spyOn(bridge, 'testConnection')
+      .mockResolvedValue({
+        ...DEFAULT_QUOTA,
+        checkedAt: 1700002000,
+      });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('app-version-badge')).toBeInTheDocument();
+    });
+
+    // 1. Opening Settings defaults 传输分片模式 to "auto" and hides 自定义分片大小 (MiB)
+    await user.click(screen.getByRole('button', { name: /打开设置/ }));
+    let dialog = screen.getByRole('dialog');
+
+    const modeSelect = within(dialog).getByRole('combobox', {
+      name: '传输分片模式',
+    });
+    expect(modeSelect).toHaveValue('auto');
+    expect(
+      within(modeSelect).getByRole('option', {
+        name: '自动（默认 16~64 MiB）',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(modeSelect).getByRole('option', {
+        name: '自定义（5~512 MiB）',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByLabelText('自定义分片大小 (MiB)'),
+    ).not.toBeInTheDocument();
+
+    // 2. Switching 传输分片模式 to "custom" reveals 自定义分片大小 (MiB) defaulted to "64" plus preset buttons
+    await user.selectOptions(modeSelect, 'custom');
+    const customInput = within(dialog).getByLabelText('自定义分片大小 (MiB)');
+    expect(customInput).toHaveValue('64');
+
+    for (const preset of [8, 16, 32, 64, 128, 256]) {
+      expect(
+        within(dialog).getByRole('button', { name: `${preset} MiB` }),
+      ).toBeInTheDocument();
+    }
+
+    // 3. Invalid inputs ("", "4", "513", "16.5", "-8") reject both 测试连接并查额度 and 保存设置
+    const expectedValidationMsg =
+      '自定义分片大小需为 5 ~ 512 MiB 的整数（R2 要求最小 5 MiB）';
+
+    for (const invalidVal of ['', '4', '513', '16.5', '-8']) {
+      await user.clear(customInput);
+      if (invalidVal !== '') {
+        await user.type(customInput, invalidVal);
+      }
+
+      await user.click(
+        within(dialog).getByRole('button', { name: /测试连接并查额度/ }),
+      );
+      expect(within(dialog).getByText(expectedValidationMsg)).toBeInTheDocument();
+      expect(testConnSpy).not.toHaveBeenCalled();
+
+      await user.click(within(dialog).getByRole('button', { name: /保存设置/ }));
+      expect(within(dialog).getByText(expectedValidationMsg)).toBeInTheDocument();
+      expect(saveConfigSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
+    }
+
+    // Boundary values 5 and 512 pass validation for 测试连接并查额度
+    for (const validBoundary of [5, 512]) {
+      await user.clear(customInput);
+      await user.type(customInput, String(validBoundary));
+      await user.click(
+        within(dialog).getByRole('button', { name: /测试连接并查额度/ }),
+      );
+      await waitFor(() => {
+        expect(testConnSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({ partSizeMb: validBoundary }),
+        );
+      });
+      expect(
+        within(dialog).queryByText(expectedValidationMsg),
+      ).not.toBeInTheDocument();
+    }
+
+    // 4. Clicking preset 16 MiB updates input to "16", then typing "24" and saving calls saveConfig with partSizeMb: 24
+    await user.click(within(dialog).getByRole('button', { name: '16 MiB' }));
+    expect(customInput).toHaveValue('16');
+
+    await user.clear(customInput);
+    await user.type(customInput, '24');
+    await user.click(within(dialog).getByRole('button', { name: /保存设置/ }));
+
+    await waitFor(() => {
+      expect(saveConfigSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          partSizeMb: 24,
+        }),
+      );
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // 5. Re-opening Settings when config.partSizeMb === 24 initializes in "custom" mode with "24", and switching back to "auto" saves partSizeMb: 0
+    saveConfigSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: /打开设置/ }));
+    dialog = screen.getByRole('dialog');
+
+    const reopenedModeSelect = within(dialog).getByRole('combobox', {
+      name: '传输分片模式',
+    });
+    expect(reopenedModeSelect).toHaveValue('custom');
+    expect(within(dialog).getByLabelText('自定义分片大小 (MiB)')).toHaveValue(
+      '24',
+    );
+
+    await user.selectOptions(reopenedModeSelect, 'auto');
+    expect(
+      within(dialog).queryByLabelText('自定义分片大小 (MiB)'),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: /保存设置/ }));
+
+    await waitFor(() => {
+      expect(saveConfigSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          partSizeMb: 0,
+        }),
+      );
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
   });
 });

@@ -98,6 +98,7 @@ export const DEFAULT_CONFIG: Config = {
   autoDownload: false,
   pollIntervalSec: 60,
   uploadConcurrency: 8,
+  partSizeMb: 0,
   autoUpdate: true,
   githubRepo: 'ElvisJENSEN/r2sync',
 };
