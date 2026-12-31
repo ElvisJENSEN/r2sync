@@ -142,8 +142,8 @@ export function TaskProgressCard({
       {/* Active / Completed / Error / Idle detail row */}
       {progress.active || isCompleted || isError ? (
         <div className="mt-2 space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <div className="flex min-w-[120px] flex-1 items-center gap-1.5">
               {progress.active ? (
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-600" />
               ) : isError ? (
@@ -159,7 +159,25 @@ export function TaskProgressCard({
               </span>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-1">
+              {progress.segmentTotal >= 2 && progress.segmentIndex > 0 && (
+                <span
+                  data-testid="segment-badge"
+                  className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-700 tabular-nums"
+                >
+                  分段 {progress.segmentIndex}/{progress.segmentTotal}
+                </span>
+              )}
+              {progress.active &&
+                progress.phase === 'uploading' &&
+                progress.uploadThreads > 0 && (
+                  <span
+                    data-testid="threads-badge"
+                    className="rounded bg-sky-100 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 tabular-nums"
+                  >
+                    {progress.uploadThreads} 线程
+                  </span>
+                )}
               {progress.queueRemaining > 0 && (
                 <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-700 tabular-nums">
                   队列剩余 {progress.queueRemaining}

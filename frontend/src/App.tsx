@@ -1,16 +1,20 @@
 import {
   ArrowDownToLine,
+  ArrowUpCircle,
   ArrowUpFromLine,
   FolderOpen,
+  Loader2,
   RefreshCw,
   Settings,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   bridge,
+  DEFAULT_APP_VERSION,
   DEFAULT_CONFIG,
   DEFAULT_PROGRESS,
   DEFAULT_QUOTA,
+  DEFAULT_UPDATE_STATUS,
 } from './bridge';
 import { FileQueueList } from './components/FileQueueList';
 import { QuotaMeters } from './components/QuotaMeters';
@@ -27,7 +31,66 @@ import type {
   RiskBlockedEvent,
   Role,
   TaskProgress,
+  UpdateStatus,
 } from './types';
+
+function getHeaderUpdatePill(
+  status: UpdateStatus,
+): { label: string; className: string; spinning?: boolean } | null {
+  switch (status.state) {
+    case 'available':
+      return {
+        label: status.latestVersion ? `新版本 ${status.latestVersion}` : '有新版本',
+        className:
+          'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100',
+      };
+    case 'downloading': {
+      const pct =
+        status.totalBytes > 0
+          ? Math.min(
+              100,
+              Math.max(
+                0,
+                Math.round((status.downloadedBytes / status.totalBytes) * 100),
+              ),
+            )
+          : null;
+      return {
+        label: pct !== null ? `下载 ${pct}%` : '下载更新',
+        className:
+          'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100',
+        spinning: true,
+      };
+    }
+    case 'waiting_idle':
+      return {
+        label: '待空闲更新',
+        className:
+          'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100',
+      };
+    case 'applying':
+      return {
+        label: '正在更新',
+        className:
+          'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100',
+        spinning: true,
+      };
+    case 'manual_required':
+      return {
+        label: '手动更新',
+        className:
+          'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100',
+      };
+    case 'error':
+      return {
+        label: '更新失败',
+        className:
+          'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100',
+      };
+    default:
+      return null;
+  }
+}
 
 function isConfigReady(cfg: Config): boolean {
   return Boolean(
@@ -51,6 +114,10 @@ export default function App() {
   const [config, setConfig] = useState<Config>(DEFAULT_CONFIG);
   const [quota, setQuota] = useState<QuotaSnapshot>(DEFAULT_QUOTA);
   const [progress, setProgress] = useState<TaskProgress>(DEFAULT_PROGRESS);
+  const [appVersion, setAppVersion] = useState<string>(DEFAULT_APP_VERSION);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>(
+    DEFAULT_UPDATE_STATUS,
+  );
   const [localFiles, setLocalFiles] = useState<LocalFileItem[]>([]);
   const [checkedPaths, setCheckedPaths] = useState<Set<string>>(new Set());
   const [remotePending, setRemotePending] = useState<ObjectMeta[]>([]);
@@ -178,13 +245,17 @@ export default function App() {
 
     async function bootstrap() {
       try {
-        const [cfg, prog] = await Promise.all([
+        const [cfg, prog, ver, upd] = await Promise.all([
           bridge.getConfig(),
           bridge.getTaskProgress(),
+          bridge.getVersion(),
+          bridge.getUpdateStatus(),
         ]);
         if (!mountedRef.current) return;
         applyConfig(cfg);
         setProgress(prog);
+        if (ver) setAppVersion(ver);
+        if (upd) setUpdateStatus(upd);
 
         await loadFilesForRole(cfg.role, true);
 
@@ -219,6 +290,12 @@ export default function App() {
     const offConfig = bridge.onEvent<Config>('config:updated', (cfg) => {
       if (mountedRef.current && cfg) applyConfig(cfg);
     });
+    const offUpdate = bridge.onEvent<UpdateStatus>(
+      'update:status',
+      (status) => {
+        if (mountedRef.current && status) setUpdateStatus(status);
+      },
+    );
     const offFiles = bridge.onEvent('files:changed', () => {
       if (mountedRef.current) {
         void loadFilesForRole(roleRef.current, false);
@@ -252,6 +329,7 @@ export default function App() {
       offProgress();
       offQuota();
       offConfig();
+      offUpdate();
       offFiles();
       offRisk();
     };
@@ -410,6 +488,22 @@ export default function App() {
     }
   }
 
+  async function handleCheckForUpdate(): Promise<UpdateStatus> {
+    const status = await bridge.checkForUpdate();
+    if (mountedRef.current && status) setUpdateStatus(status);
+    return status;
+  }
+
+  async function handleApplyUpdate(): Promise<UpdateStatus> {
+    const status = await bridge.applyUpdate();
+    if (mountedRef.current && status) setUpdateStatus(status);
+    return status;
+  }
+
+  const displayVersion =
+    appVersion || updateStatus.currentVersion || DEFAULT_APP_VERSION;
+  const headerUpdatePill = getHeaderUpdatePill(updateStatus);
+
   return (
     <div className="flex h-screen w-full min-w-[440px] flex-col overflow-hidden bg-slate-50 text-slate-900">
       {/* Top Role & Automation Header */}
@@ -445,19 +539,47 @@ export default function App() {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            aria-label="打开设置"
-            title="Cloudflare R2 连接与同步目录设置"
-            className="relative inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100"
-          >
-            <Settings className="h-3.5 w-3.5 text-slate-600" />
-            <span>设置</span>
-            {!configured && (
-              <span className="h-2 w-2 rounded-full bg-amber-500" />
+          <div className="flex min-w-0 items-center gap-1.5">
+            {headerUpdatePill && (
+              <button
+                type="button"
+                data-testid="header-update-pill"
+                onClick={() => setSettingsOpen(true)}
+                title={`更新状态：${updateStatus.message || headerUpdatePill.label}（点击查看）`}
+                aria-label={`更新状态：${headerUpdatePill.label}`}
+                className={`inline-flex max-w-[116px] items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors tabular-nums ${headerUpdatePill.className}`}
+              >
+                {headerUpdatePill.spinning ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                ) : (
+                  <ArrowUpCircle className="h-3 w-3 shrink-0" />
+                )}
+                <span className="truncate">{headerUpdatePill.label}</span>
+              </button>
             )}
-          </button>
+
+            <span
+              data-testid="app-version-badge"
+              className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200/80 tabular-nums"
+              title={`当前版本 ${displayVersion}`}
+            >
+              {displayVersion}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="打开设置"
+              title="Cloudflare R2 连接与同步目录设置"
+              className="relative inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100"
+            >
+              <Settings className="h-3.5 w-3.5 text-slate-600" />
+              <span>设置</span>
+              {!configured && (
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Quick Automation Controls */}
@@ -646,10 +768,14 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         initialConfig={config}
+        appVersion={displayVersion}
+        updateStatus={updateStatus}
         onClose={() => setSettingsOpen(false)}
         onSelectDirectory={() => bridge.selectDirectory()}
         onTestConnection={(cfg) => bridge.testConnection(cfg)}
         onSave={handleSaveSettings}
+        onCheckUpdate={handleCheckForUpdate}
+        onApplyUpdate={handleApplyUpdate}
       />
 
       <RiskAlertModal risk={riskEvent} onClose={() => setRiskEvent(null)} />

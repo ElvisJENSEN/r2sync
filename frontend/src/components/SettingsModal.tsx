@@ -1,46 +1,117 @@
 import {
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
+  ExternalLink,
   Eye,
   EyeOff,
   FolderOpen,
   Loader2,
+  RefreshCw,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { Config, QuotaSnapshot } from '../types';
+import type { Config, QuotaSnapshot, UpdateStatus } from '../types';
 import { formatDecimalGB, formatOpsWan } from './QuotaMeters';
+import { formatTransferBytes } from './TaskProgressCard';
+
+const CONCURRENCY_OPTIONS = Array.from({ length: 16 }, (_, idx) => idx + 1);
+
+function getUpdateStatusSummary(
+  status: UpdateStatus,
+  appVersion: string,
+): { label: string; toneClass: string } {
+  switch (status.state) {
+    case 'checking':
+      return {
+        label: '正在检查 GitHub Releases 最新版本...',
+        toneClass: 'text-sky-700',
+      };
+    case 'up_to_date':
+      return {
+        label: `已是最新版本 (${status.currentVersion || appVersion})`,
+        toneClass: 'text-emerald-700',
+      };
+    case 'available':
+      return {
+        label: `发现新版本 ${status.latestVersion || ''}${status.assetName ? ` · ${status.assetName}` : ''}`,
+        toneClass: 'text-sky-700',
+      };
+    case 'downloading':
+      return {
+        label: `正在下载更新包 ${status.assetName || ''}`,
+        toneClass: 'text-sky-700',
+      };
+    case 'waiting_idle':
+      return {
+        label: '已校验完成，等待当前同步任务结束后自动更新',
+        toneClass: 'text-amber-800',
+      };
+    case 'applying':
+      return {
+        label: '正在应用更新并准备重启...',
+        toneClass: 'text-sky-700',
+      };
+    case 'manual_required':
+      return {
+        label: '当前平台需手动下载更新',
+        toneClass: 'text-amber-800',
+      };
+    case 'error':
+      return {
+        label: '更新操作失败',
+        toneClass: 'text-rose-700',
+      };
+    default:
+      return {
+        label: '尚未检查更新',
+        toneClass: 'text-slate-500',
+      };
+  }
+}
 
 interface SettingsModalProps {
   open: boolean;
   initialConfig: Config;
+  appVersion: string;
+  updateStatus: UpdateStatus;
   onClose: () => void;
   onSelectDirectory: () => Promise<string>;
   onTestConnection: (cfg: Config) => Promise<QuotaSnapshot>;
   onSave: (cfg: Config) => Promise<void>;
+  onCheckUpdate: () => Promise<UpdateStatus>;
+  onApplyUpdate: () => Promise<UpdateStatus>;
 }
 
 export function SettingsModal({
   open,
   initialConfig,
+  appVersion,
+  updateStatus,
   onClose,
   onSelectDirectory,
   onTestConnection,
   onSave,
+  onCheckUpdate,
+  onApplyUpdate,
 }: SettingsModalProps) {
   const [draft, setDraft] = useState<Config>(initialConfig);
   const [showSecret, setShowSecret] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [testResult, setTestResult] = useState<QuotaSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [updateError, setUpdateError] = useState('');
 
   useEffect(() => {
     if (open) {
       setDraft(initialConfig);
       setTestResult(null);
       setErrorMsg('');
+      setUpdateError('');
     }
   }, [open, initialConfig]);
 
@@ -84,6 +155,54 @@ export function SettingsModal({
       setSaving(false);
     }
   }
+
+  async function handleCheckUpdate() {
+    setCheckingUpdate(true);
+    setUpdateError('');
+    try {
+      await onCheckUpdate();
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleApplyUpdate() {
+    setApplyingUpdate(true);
+    setUpdateError('');
+    try {
+      await onApplyUpdate();
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApplyingUpdate(false);
+    }
+  }
+
+  const updateSummary = getUpdateStatusSummary(updateStatus, appVersion);
+  const isUpdateBusy =
+    checkingUpdate ||
+    applyingUpdate ||
+    updateStatus.state === 'checking' ||
+    updateStatus.state === 'downloading' ||
+    updateStatus.state === 'applying';
+  const canApplyUpdate =
+    updateStatus.state === 'available' ||
+    (updateStatus.state === 'error' && Boolean(updateStatus.latestVersion));
+  const safeReleaseUrl = /^https?:\/\//i.test(updateStatus.releaseUrl)
+    ? updateStatus.releaseUrl
+    : '';
+  const downloadPct =
+    updateStatus.totalBytes > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            (updateStatus.downloadedBytes / updateStatus.totalBytes) * 100,
+          ),
+        )
+      : 0;
 
   return (
     <div
@@ -269,24 +388,53 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Prefix */}
-          <div>
-            <label
-              htmlFor="cfg-prefix"
-              className="mb-1 block font-medium text-slate-700"
-            >
-              中转对象前缀 (Prefix)
-            </label>
-            <input
-              id="cfg-prefix"
-              type="text"
-              value={draft.prefix}
-              onChange={(e) =>
-                setDraft((p) => ({ ...p, prefix: e.target.value }))
-              }
-              placeholder="sync-relay/"
-              className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
-            />
+          {/* Prefix & Upload Concurrency */}
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label
+                htmlFor="cfg-prefix"
+                className="mb-1 block font-medium text-slate-700"
+              >
+                中转对象前缀 (Prefix)
+              </label>
+              <input
+                id="cfg-prefix"
+                type="text"
+                value={draft.prefix}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, prefix: e.target.value }))
+                }
+                placeholder="sync-relay/"
+                className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="cfg-upload-concurrency"
+                className="mb-1 block font-medium text-slate-700"
+              >
+                单文件上传并发线程数
+              </label>
+              <select
+                id="cfg-upload-concurrency"
+                aria-label="单文件上传并发线程数"
+                value={draft.uploadConcurrency || 8}
+                onChange={(e) =>
+                  setDraft((p) => ({
+                    ...p,
+                    uploadConcurrency: Number(e.target.value),
+                  }))
+                }
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500 tabular-nums"
+              >
+                {CONCURRENCY_OPTIONS.map((n) => (
+                  <option key={n} value={n}>
+                    {n === 8 ? '8 线程（默认推荐）' : `${n} 线程`}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Cloudflare Analytics API Token */}
@@ -320,6 +468,139 @@ export function SettingsModal({
                   <Eye className="h-3.5 w-3.5" />
                 )}
               </button>
+            </div>
+          </div>
+
+          {/* Version & Auto-Update */}
+          <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800">
+                版本与自动更新
+              </span>
+              <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200 tabular-nums">
+                {appVersion}
+              </span>
+            </div>
+
+            <div>
+              <label
+                htmlFor="cfg-github-repo"
+                className="mb-1 block font-medium text-slate-700"
+              >
+                GitHub 仓库
+              </label>
+              <input
+                id="cfg-github-repo"
+                type="text"
+                value={draft.githubRepo}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, githubRepo: e.target.value }))
+                }
+                placeholder="ElvisJENSEN/r2sync"
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-slate-700">
+                自动检测并自动更新
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={draft.autoUpdate}
+                aria-label="自动检测并自动更新"
+                onClick={() =>
+                  setDraft((p) => ({ ...p, autoUpdate: !p.autoUpdate }))
+                }
+                className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                  draft.autoUpdate ? 'bg-sky-600' : 'bg-slate-300'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-sm transition-transform ${
+                    draft.autoUpdate ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="space-y-1 rounded-md border border-slate-200/80 bg-white px-2.5 py-1.5 text-[11px]">
+              <div className={`font-medium ${updateSummary.toneClass}`}>
+                {updateSummary.label}
+              </div>
+              {updateStatus.message &&
+                updateStatus.message !== updateSummary.label && (
+                  <div className="text-slate-600">{updateStatus.message}</div>
+                )}
+              {updateStatus.state === 'downloading' &&
+                updateStatus.totalBytes > 0 && (
+                  <div className="space-y-1 pt-0.5 tabular-nums">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                      <div
+                        className="h-full rounded-full bg-sky-600 transition-all duration-200"
+                        style={{ width: `${downloadPct}%` }}
+                      />
+                    </div>
+                    <div className="text-right text-[10.5px] text-slate-500">
+                      {formatTransferBytes(updateStatus.downloadedBytes)} /{' '}
+                      {formatTransferBytes(updateStatus.totalBytes)} (
+                      {downloadPct.toFixed(0)}%)
+                    </div>
+                  </div>
+                )}
+            </div>
+
+            {updateError && (
+              <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+                {updateError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isUpdateBusy}
+                  onClick={() => void handleCheckUpdate()}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  {checkingUpdate || updateStatus.state === 'checking' ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" />
+                  )}
+                  <span>立即检查更新</span>
+                </button>
+
+                {canApplyUpdate && (
+                  <button
+                    type="button"
+                    disabled={isUpdateBusy}
+                    onClick={() => void handleApplyUpdate()}
+                    className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    {applyingUpdate ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <ArrowUpCircle className="h-3 w-3" />
+                    )}
+                    <span>立即更新</span>
+                  </button>
+                )}
+              </div>
+
+              {safeReleaseUrl && (
+                <a
+                  href={safeReleaseUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:text-sky-800 hover:underline"
+                >
+                  <span>查看 Release</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
             </div>
           </div>
 

@@ -12,6 +12,9 @@ export interface Config {
   autoUpload: boolean;
   autoDownload: boolean;
   pollIntervalSec: number;
+  uploadConcurrency: number;
+  autoUpdate: boolean;
+  githubRepo: string;
 }
 
 export interface ObjectMeta {
@@ -22,6 +25,12 @@ export interface ObjectMeta {
   origMtime: number;
   lastModified: string;
   etag: string;
+  segmentId?: string;
+  segmentIndex?: number;
+  segmentTotal?: number;
+  segmentOffset?: number;
+  totalSize?: number;
+  totalSha256?: string;
 }
 
 export interface QuotaSnapshot {
@@ -92,8 +101,35 @@ export interface TaskProgress {
   queueCompleted: number;
   queueTotal: number;
   queueRemaining: number;
+  segmentIndex: number;
+  segmentTotal: number;
+  uploadThreads: number;
   message: string;
   lastError: string;
+}
+
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'waiting_idle'
+  | 'applying'
+  | 'manual_required'
+  | 'error';
+
+export interface UpdateStatus {
+  state: UpdateState;
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  releaseNotes: string;
+  assetName: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+  checkedAt: number;
 }
 
 export type AppEventName =
@@ -101,7 +137,8 @@ export type AppEventName =
   | 'quota:updated'
   | 'files:changed'
   | 'risk:blocked'
-  | 'config:updated';
+  | 'config:updated'
+  | 'update:status';
 
 export const SAFE_STORAGE_LIMIT_BYTES = 9_500_000_000;
 export const SAFE_CLASS_A_LIMIT_OPS = 950_000;

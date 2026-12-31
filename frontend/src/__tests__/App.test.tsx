@@ -4,7 +4,14 @@ import userEvent from '@testing-library/user-event';
 import { StrictMode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
-import { bridge, DEFAULT_CONFIG, DEFAULT_PROGRESS, DEFAULT_QUOTA } from '../bridge';
+import {
+  bridge,
+  DEFAULT_APP_VERSION,
+  DEFAULT_CONFIG,
+  DEFAULT_PROGRESS,
+  DEFAULT_QUOTA,
+  DEFAULT_UPDATE_STATUS,
+} from '../bridge';
 import type {
   AppEventName,
   Config,
@@ -12,6 +19,7 @@ import type {
   QuotaSnapshot,
   RiskBlockedEvent,
   TaskProgress,
+  UpdateStatus,
 } from '../types';
 
 type ListenerMap = Map<AppEventName, Set<(payload: unknown) => void>>;
@@ -21,6 +29,8 @@ function setupBridgeMock(overrides?: {
   quota?: Partial<QuotaSnapshot>;
   files?: LocalFileItem[];
   progress?: Partial<TaskProgress>;
+  version?: string;
+  updateStatus?: Partial<UpdateStatus>;
 }) {
   const listeners: ListenerMap = new Map();
 
@@ -37,6 +47,9 @@ function setupBridgeMock(overrides?: {
     autoUpload: false,
     autoDownload: false,
     pollIntervalSec: 60,
+    uploadConcurrency: 8,
+    autoUpdate: true,
+    githubRepo: 'ElvisJENSEN/r2sync',
     ...overrides?.config,
   };
 
@@ -52,6 +65,13 @@ function setupBridgeMock(overrides?: {
     ...DEFAULT_PROGRESS,
     role: currentConfig.role,
     ...overrides?.progress,
+  };
+
+  const currentVersion = overrides?.version ?? DEFAULT_APP_VERSION;
+  let currentUpdateStatus: UpdateStatus = {
+    ...DEFAULT_UPDATE_STATUS,
+    currentVersion,
+    ...overrides?.updateStatus,
   };
 
   vi.spyOn(bridge, 'getConfig').mockImplementation(async () => ({ ...currentConfig }));
@@ -79,6 +99,16 @@ function setupBridgeMock(overrides?: {
   vi.spyOn(bridge, 'getTaskProgress').mockImplementation(async () => ({
     ...currentProgress,
   }));
+  vi.spyOn(bridge, 'getVersion').mockImplementation(async () => currentVersion);
+  vi.spyOn(bridge, 'getUpdateStatus').mockImplementation(async () => ({
+    ...currentUpdateStatus,
+  }));
+  const checkForUpdateSpy = vi
+    .spyOn(bridge, 'checkForUpdate')
+    .mockImplementation(async () => ({ ...currentUpdateStatus }));
+  const applyUpdateSpy = vi
+    .spyOn(bridge, 'applyUpdate')
+    .mockImplementation(async () => ({ ...currentUpdateStatus }));
   const startUploadSpy = vi
     .spyOn(bridge, 'startUpload')
     .mockImplementation(async () => {});
@@ -117,8 +147,13 @@ function setupBridgeMock(overrides?: {
     startUploadSpy,
     startDownloadSpy,
     cancelTaskSpy,
+    checkForUpdateSpy,
+    applyUpdateSpy,
     setMockConfig(next: Partial<Config>) {
       currentConfig = { ...currentConfig, ...next };
+    },
+    setMockUpdateStatus(next: Partial<UpdateStatus>) {
+      currentUpdateStatus = { ...currentUpdateStatus, ...next };
     },
   };
 }
@@ -568,5 +603,241 @@ describe('Compact 500x640 R2 Relay Sync Desktop UI', () => {
     });
 
     expect(getRemoteSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders current version badge and updates uploadConcurrency and autoUpdate settings', async () => {
+    const user = userEvent.setup();
+    setupBridgeMock({
+      version: 'v1.1.0',
+      config: {
+        uploadConcurrency: 8,
+        autoUpdate: true,
+        githubRepo: 'ElvisJENSEN/r2sync',
+      },
+    });
+
+    const saveConfigSpy = vi.spyOn(bridge, 'saveConfig');
+
+    render(<App />);
+
+    // Version badge appears in main header
+    expect(await screen.findByTestId('app-version-badge')).toHaveTextContent(
+      'v1.1.0',
+    );
+
+    // Open Settings modal and check version, concurrency control, and auto-update controls
+    await user.click(screen.getByRole('button', { name: /打开设置/ }));
+    const dialog = screen.getByRole('dialog');
+
+    expect(within(dialog).getByText('v1.1.0')).toBeInTheDocument();
+    expect(
+      within(dialog).getByLabelText(/GitHub 仓库/),
+    ).toHaveValue('ElvisJENSEN/r2sync');
+
+    const concurrencySelect = within(dialog).getByRole('combobox', {
+      name: /单文件上传并发线程数/,
+    });
+    expect(concurrencySelect).toHaveValue('8');
+    expect(
+      within(concurrencySelect).getByRole('option', {
+        name: /8 线程（默认推荐）/,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(concurrencySelect).getAllByRole('option'),
+    ).toHaveLength(16);
+
+    await user.selectOptions(concurrencySelect, '12');
+
+    const autoUpdateSwitch = within(dialog).getByRole('switch', {
+      name: /自动检测并自动更新/,
+    });
+    expect(autoUpdateSwitch).toHaveAttribute('aria-checked', 'true');
+    await user.click(autoUpdateSwitch);
+    expect(autoUpdateSwitch).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(within(dialog).getByRole('button', { name: /保存设置/ }));
+
+    await waitFor(() => {
+      expect(saveConfigSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          uploadConcurrency: 12,
+          autoUpdate: false,
+          githubRepo: 'ElvisJENSEN/r2sync',
+        }),
+      );
+    });
+  });
+
+  it('displays multi-segment badge and upload thread count on TaskProgressCard', async () => {
+    const { emit } = setupBridgeMock({
+      config: {
+        role: 'uploader',
+      },
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-progress-card')).toBeInTheDocument();
+    });
+
+    act(() => {
+      emit<TaskProgress>('task:progress', {
+        active: true,
+        role: 'uploader',
+        phase: 'uploading',
+        currentFile: 'raw/master-cut.mov',
+        bytesDone: 10_000_000_000,
+        bytesTotal: 20_000_000_000,
+        speedBps: 42 * 1024 * 1024,
+        queueCompleted: 0,
+        queueTotal: 2,
+        queueRemaining: 1,
+        segmentIndex: 2,
+        segmentTotal: 3,
+        uploadThreads: 12,
+        message: '正在分段并发上传至 Cloudflare R2...',
+        lastError: '',
+      });
+    });
+
+    const card = screen.getByTestId('task-progress-card');
+    await waitFor(() => {
+      expect(within(card).getByText('raw/master-cut.mov')).toBeInTheDocument();
+    });
+    expect(within(card).getByText('分段 2/3')).toBeInTheDocument();
+    expect(within(card).getByText('12 线程')).toBeInTheDocument();
+    expect(within(card).getByText(/50%/)).toBeInTheDocument();
+  });
+
+  it('displays segmented pending badge on downloader FileQueueList', async () => {
+    setupBridgeMock({
+      config: {
+        role: 'downloader',
+      },
+    });
+
+    vi.spyOn(bridge, 'getRemoteAndHistory').mockResolvedValue({
+      pending: [
+        {
+          key: 'sync-relay/files/huge.iso.r2seg.000002_of_000003',
+          relPath: 'huge.iso',
+          size: 8_000_000_000,
+          sha256: 'abc123',
+          origMtime: 1700000100,
+          lastModified: '2026-12-31T12:00:00Z',
+          etag: 'etag-seg-2',
+          segmentId: 'sess-01',
+          segmentIndex: 2,
+          segmentTotal: 3,
+          segmentOffset: 8_000_000_000,
+          totalSize: 20_000_000_000,
+          totalSha256: 'fullsha',
+        },
+      ],
+      history: [],
+      quota: {
+        ...DEFAULT_QUOTA,
+        usedStorageBytes: 8_000_000_000,
+        checkedAt: 1700000300,
+      },
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('huge.iso')).toBeInTheDocument();
+    });
+    expect(screen.getByText('分段 2/3')).toBeInTheDocument();
+  });
+
+  it('handles GitHub release update status pills and manual update check/apply in Settings', async () => {
+    const user = userEvent.setup();
+    const { emit, checkForUpdateSpy, applyUpdateSpy } = setupBridgeMock({
+      version: 'v1.1.0',
+    });
+
+    checkForUpdateSpy.mockResolvedValue({
+      ...DEFAULT_UPDATE_STATUS,
+      state: 'available',
+      currentVersion: 'v1.1.0',
+      latestVersion: 'v1.2.0',
+      releaseUrl: 'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+      assetName: 'r2sync-darwin-arm64.zip',
+      message: '发现新版本 v1.2.0',
+      checkedAt: 1700001000,
+    });
+
+    applyUpdateSpy.mockResolvedValue({
+      ...DEFAULT_UPDATE_STATUS,
+      state: 'waiting_idle',
+      currentVersion: 'v1.1.0',
+      latestVersion: 'v1.2.0',
+      releaseUrl: 'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+      assetName: 'r2sync-darwin-arm64.zip',
+      message: '已校验完成，等待当前同步任务结束后自动更新',
+      checkedAt: 1700001020,
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('app-version-badge')).toHaveTextContent('v1.1.0');
+    });
+
+    // Emit available update status -> top-bar update pill shows
+    act(() => {
+      emit<UpdateStatus>('update:status', {
+        ...DEFAULT_UPDATE_STATUS,
+        state: 'available',
+        currentVersion: 'v1.1.0',
+        latestVersion: 'v1.2.0',
+        releaseUrl: 'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+        assetName: 'r2sync-darwin-arm64.zip',
+        message: '发现新版本 v1.2.0',
+        checkedAt: 1700001000,
+      });
+    });
+
+    const updatePill = await screen.findByTestId('header-update-pill');
+    expect(updatePill).toHaveTextContent(/v1\.2\.0/);
+
+    // Clicking the pill opens Settings
+    await user.click(updatePill);
+    const dialog = screen.getByRole('dialog');
+
+    const checkBtn = within(dialog).getByRole('button', { name: /立即检查更新/ });
+    await user.click(checkBtn);
+    expect(checkForUpdateSpy).toHaveBeenCalledTimes(1);
+
+    const applyBtn = await within(dialog).findByRole('button', {
+      name: /立即更新/,
+    });
+    await user.click(applyBtn);
+    expect(applyUpdateSpy).toHaveBeenCalledTimes(1);
+
+    // Emit waiting_idle status -> both top-bar pill and Settings reflect waiting_idle
+    act(() => {
+      emit<UpdateStatus>('update:status', {
+        ...DEFAULT_UPDATE_STATUS,
+        state: 'waiting_idle',
+        currentVersion: 'v1.1.0',
+        latestVersion: 'v1.2.0',
+        releaseUrl: 'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+        assetName: 'r2sync-darwin-arm64.zip',
+        message: '已校验完成，等待当前同步任务结束后自动更新',
+        checkedAt: 1700001050,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('header-update-pill')).toHaveTextContent(
+        /待空闲更新/,
+      );
+      expect(
+        within(dialog).getByText(/等待当前同步任务结束后自动更新/),
+      ).toBeInTheDocument();
+    });
   });
 });

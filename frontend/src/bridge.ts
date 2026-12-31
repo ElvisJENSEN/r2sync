@@ -5,6 +5,7 @@ import type {
   LocalFileItem,
   QuotaSnapshot,
   TaskProgress,
+  UpdateStatus,
 } from './types';
 import {
   SAFE_CLASS_A_LIMIT_OPS,
@@ -30,6 +31,10 @@ interface WailsGoApp {
   StartDownload(): Promise<void>;
   CancelTask(): Promise<void>;
   GetTaskProgress(): Promise<TaskProgress>;
+  GetVersion(): Promise<string>;
+  GetUpdateStatus(): Promise<UpdateStatus>;
+  CheckForUpdate(): Promise<UpdateStatus>;
+  ApplyUpdate(): Promise<UpdateStatus>;
 }
 
 interface WailsRuntime {
@@ -66,11 +71,17 @@ export interface AppBridge {
   startDownload(): Promise<void>;
   cancelTask(): Promise<void>;
   getTaskProgress(): Promise<TaskProgress>;
+  getVersion(): Promise<string>;
+  getUpdateStatus(): Promise<UpdateStatus>;
+  checkForUpdate(): Promise<UpdateStatus>;
+  applyUpdate(): Promise<UpdateStatus>;
   onEvent<T = unknown>(
     eventName: AppEventName,
     handler: (payload: T) => void,
   ): () => void;
 }
+
+export const DEFAULT_APP_VERSION = 'v1.1.0';
 
 export const DEFAULT_CONFIG: Config = {
   role: 'uploader',
@@ -84,6 +95,9 @@ export const DEFAULT_CONFIG: Config = {
   autoUpload: false,
   autoDownload: false,
   pollIntervalSec: 60,
+  uploadConcurrency: 8,
+  autoUpdate: true,
+  githubRepo: 'ElvisJENSEN/r2sync',
 };
 
 export const DEFAULT_QUOTA: QuotaSnapshot = {
@@ -110,8 +124,24 @@ export const DEFAULT_PROGRESS: TaskProgress = {
   queueCompleted: 0,
   queueTotal: 0,
   queueRemaining: 0,
+  segmentIndex: 0,
+  segmentTotal: 0,
+  uploadThreads: 0,
   message: '',
   lastError: '',
+};
+
+export const DEFAULT_UPDATE_STATUS: UpdateStatus = {
+  state: 'idle',
+  currentVersion: DEFAULT_APP_VERSION,
+  latestVersion: '',
+  releaseUrl: '',
+  releaseNotes: '',
+  assetName: '',
+  downloadedBytes: 0,
+  totalBytes: 0,
+  message: '',
+  checkedAt: 0,
 };
 
 function getWailsApp(): WailsGoApp | undefined {
@@ -204,6 +234,26 @@ export const bridge: AppBridge = {
     const api = getWailsApp();
     if (!api) return { ...DEFAULT_PROGRESS };
     return api.GetTaskProgress();
+  },
+  async getVersion() {
+    const api = getWailsApp();
+    if (!api) return DEFAULT_APP_VERSION;
+    return api.GetVersion();
+  },
+  async getUpdateStatus() {
+    const api = getWailsApp();
+    if (!api) return { ...DEFAULT_UPDATE_STATUS };
+    return api.GetUpdateStatus();
+  },
+  async checkForUpdate() {
+    const api = getWailsApp();
+    if (!api) return { ...DEFAULT_UPDATE_STATUS };
+    return api.CheckForUpdate();
+  },
+  async applyUpdate() {
+    const api = getWailsApp();
+    if (!api) return { ...DEFAULT_UPDATE_STATUS };
+    return api.ApplyUpdate();
   },
   onEvent<T = unknown>(
     eventName: AppEventName,

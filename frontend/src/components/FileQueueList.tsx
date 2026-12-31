@@ -288,26 +288,44 @@ export function FileQueueList({
               <span>R2 中转桶内暂无待拉取文件</span>
             </div>
           ) : (
-            remotePending.map((obj) => (
-              <div
-                key={obj.key}
-                className="flex items-center gap-2.5 px-3 py-2 text-xs"
-              >
-                <CloudDownload className="h-3.5 w-3.5 shrink-0 text-sky-600" />
-                <span
-                  className="min-w-0 flex-1 truncate font-medium text-slate-800"
-                  title={obj.relPath}
+            remotePending.map((obj) => {
+              const isSegmented =
+                (obj.segmentTotal ?? 0) >= 2 && (obj.segmentIndex ?? 0) > 0;
+              return (
+                <div
+                  key={obj.key}
+                  className="flex items-center gap-2 px-3 py-2 text-xs"
                 >
-                  {obj.relPath}
-                </span>
-                <span className="shrink-0 text-[11px] text-slate-500 tabular-nums">
-                  {formatTransferBytes(obj.size)}
-                </span>
-                <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700">
-                  {activeFile === obj.relPath ? '下载中' : '待拉取清理'}
-                </span>
-              </div>
-            ))
+                  <CloudDownload className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <span
+                      className="truncate font-medium text-slate-800"
+                      title={obj.relPath}
+                    >
+                      {obj.relPath}
+                    </span>
+                    {isSegmented && (
+                      <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-700 tabular-nums">
+                        分段 {obj.segmentIndex}/{obj.segmentTotal}
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    className="shrink-0 text-[11px] text-slate-500 tabular-nums"
+                    title={
+                      obj.totalSize && obj.totalSize > obj.size
+                        ? `当前分段 ${formatTransferBytes(obj.size)} / 整文件 ${formatTransferBytes(obj.totalSize)}`
+                        : undefined
+                    }
+                  >
+                    {formatTransferBytes(obj.size)}
+                  </span>
+                  <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700">
+                    {activeFile === obj.relPath ? '下载中' : '待拉取清理'}
+                  </span>
+                </div>
+              );
+            })
           )
         ) : downloadHistory.length === 0 ? (
           <div className="flex h-full min-h-[140px] flex-col items-center justify-center px-4 text-center text-xs text-slate-400">
