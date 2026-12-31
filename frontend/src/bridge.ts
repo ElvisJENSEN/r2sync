@@ -40,6 +40,7 @@ interface WailsGoApp {
 interface WailsRuntime {
   EventsOn(eventName: string, callback: (...data: unknown[]) => void): () => void;
   EventsOff(eventName: string, ...additionalEventNames: string[]): void;
+  BrowserOpenURL?(url: string): void;
 }
 
 declare global {
@@ -75,6 +76,7 @@ export interface AppBridge {
   getUpdateStatus(): Promise<UpdateStatus>;
   checkForUpdate(): Promise<UpdateStatus>;
   applyUpdate(): Promise<UpdateStatus>;
+  openExternalUrl(url: string): void;
   onEvent<T = unknown>(
     eventName: AppEventName,
     handler: (payload: T) => void,
@@ -254,6 +256,18 @@ export const bridge: AppBridge = {
     const api = getWailsApp();
     if (!api) return { ...DEFAULT_UPDATE_STATUS };
     return api.ApplyUpdate();
+  },
+  openExternalUrl(url: string) {
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return;
+    const rt = getWailsRuntime();
+    if (rt?.BrowserOpenURL) {
+      rt.BrowserOpenURL(trimmed);
+      return;
+    }
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(trimmed, '_blank', 'noopener,noreferrer');
+    }
   },
   onEvent<T = unknown>(
     eventName: AppEventName,

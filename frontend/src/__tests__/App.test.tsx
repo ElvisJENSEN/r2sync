@@ -840,4 +840,68 @@ describe('Compact 500x640 R2 Relay Sync Desktop UI', () => {
       ).toBeInTheDocument();
     });
   });
+
+  it('opens release URL through bridge.openExternalUrl using Wails BrowserOpenURL with window.open fallback', async () => {
+    const user = userEvent.setup();
+    setupBridgeMock({
+      version: 'v1.1.0',
+      updateStatus: {
+        state: 'available',
+        currentVersion: 'v1.1.0',
+        latestVersion: 'v1.2.0',
+        releaseUrl: 'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+        assetName: 'r2sync-darwin-arm64.zip',
+        message: '发现新版本 v1.2.0',
+        checkedAt: 1700001000,
+      },
+    });
+    const openExternalSpy = vi
+      .spyOn(bridge, 'openExternalUrl')
+      .mockImplementation(() => {});
+
+    render(<App />);
+    await user.click(await screen.findByTestId('header-update-pill'));
+    const dialog = screen.getByRole('dialog');
+    const releaseBtn = within(dialog).getByRole('button', {
+      name: /查看 Release/,
+    });
+    await user.click(releaseBtn);
+    expect(openExternalSpy).toHaveBeenCalledWith(
+      'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+    );
+
+    // Exercise real bridge.openExternalUrl implementation directly.
+    openExternalSpy.mockRestore();
+    const browserOpenSpy = vi.fn();
+    const windowOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const origRuntime = window.runtime;
+    window.runtime = {
+      EventsOn: () => () => {},
+      EventsOff: () => {},
+      BrowserOpenURL: browserOpenSpy,
+    };
+    try {
+      bridge.openExternalUrl('https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0');
+      expect(browserOpenSpy).toHaveBeenCalledWith(
+        'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+      );
+      expect(windowOpenSpy).not.toHaveBeenCalled();
+
+      // Reject non-http(s) URLs.
+      bridge.openExternalUrl('javascript:alert(1)');
+      expect(browserOpenSpy).toHaveBeenCalledTimes(1);
+
+      // Fallback to window.open when BrowserOpenURL is unavailable.
+      window.runtime = undefined;
+      bridge.openExternalUrl('https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0');
+      expect(windowOpenSpy).toHaveBeenCalledWith(
+        'https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0',
+        '_blank',
+        'noopener,noreferrer',
+      );
+    } finally {
+      window.runtime = origRuntime;
+      windowOpenSpy.mockRestore();
+    }
+  });
 });

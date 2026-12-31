@@ -781,6 +781,10 @@ func (e *Engine) runUploadWorker(ctx context.Context, taskID uint64) {
 				}
 
 				wrec.Status = state.StatusSynced
+				wrec.SegmentIndex = 0
+				wrec.SegmentTotal = 0
+				wrec.SegmentBaseSize = 0
+				wrec.SessionID = ""
 				wrec.UpdatedAt = time.Now().Unix()
 				if err := e.store.UpsertFile(cfg.SyncDir, wrec); err != nil {
 					e.failTask(taskID, config.RoleUploader, err)
@@ -1070,6 +1074,10 @@ func (e *Engine) drainPendingObjects(
 			if rec, ok := e.store.GetFile(cfg.SyncDir, pobj.RelPath); ok && rec.Status == state.StatusWaitingRemote {
 				if rec.SegmentTotal <= 1 || rec.SegmentIndex >= rec.SegmentTotal {
 					rec.Status = state.StatusSynced
+					rec.SegmentIndex = 0
+					rec.SegmentTotal = 0
+					rec.SegmentBaseSize = 0
+					rec.SessionID = ""
 					rec.UpdatedAt = time.Now().Unix()
 					_ = e.store.UpsertFile(cfg.SyncDir, rec)
 					e.emitFilesChanged()
@@ -1101,6 +1109,21 @@ func (e *Engine) relayMultiSegmentFile(
 		sessionID     string
 	)
 
+	markFailed := func() {
+		if e.store != nil {
+			_ = e.store.UpsertFile(cfg.SyncDir, state.FileRecord{
+				RelPath:     relPath,
+				Status:      state.StatusFailed,
+				SyncedSize:  totalSize,
+				SyncedMtime: expectedMtime,
+				SHA256:      totalSHA,
+				UpdatedAt:   time.Now().Unix(),
+			})
+			e.emitFilesChanged()
+		}
+	}
+	hasPriorUploadedSeg := resumedRec != nil
+
 	if resumedRec != nil {
 		segBaseSize = resumedRec.SegmentBaseSize
 		segTotal = resumedRec.SegmentTotal
@@ -1125,6 +1148,7 @@ func (e *Engine) relayMultiSegmentFile(
 			return fmt.Errorf("cannot resume segmented relay for %q: inconsistent size %d / base %d / total %d", relPath, totalSize, segBaseSize, segTotal)
 		}
 		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			markFailed()
 			return err
 		}
 	} else {
@@ -1233,6 +1257,9 @@ func (e *Engine) relayMultiSegmentFile(
 			return err
 		}
 		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			if hasPriorUploadedSeg {
+				markFailed()
+			}
 			return err
 		}
 
@@ -1264,6 +1291,9 @@ func (e *Engine) relayMultiSegmentFile(
 				return err
 			}
 			if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+				if hasPriorUploadedSeg {
+					markFailed()
+				}
 				return err
 			}
 		}
@@ -1300,6 +1330,9 @@ func (e *Engine) relayMultiSegmentFile(
 			return hashErr
 		}
 		if err := verifySourceUnchanged(localPath, relPath, totalSize, expectedMtime); err != nil {
+			if hasPriorUploadedSeg {
+				markFailed()
+			}
 			return err
 		}
 
@@ -1372,22 +1405,19 @@ func (e *Engine) relayMultiSegmentFile(
 		if err := e.waitUntilRemoteDeleted(ctx, taskID, cfg, qg, tm, segKey, relPath, segOffset+segLen, totalSize, segIdx, segTotal, false); err != nil {
 			return err
 		}
+		hasPriorUploadedSeg = true
 	}
 
 	if e.store != nil {
 		finalKey := cfg.Prefix + "files/" + r2.FormatSegmentRelPath(relPath, segTotal, segTotal)
 		if err := e.store.UpsertFile(cfg.SyncDir, state.FileRecord{
-			RelPath:         relPath,
-			Status:          state.StatusSynced,
-			SyncedSize:      totalSize,
-			SyncedMtime:     expectedMtime,
-			SHA256:          totalSHA,
-			RemoteKey:       finalKey,
-			SegmentIndex:    segTotal,
-			SegmentTotal:    segTotal,
-			SegmentBaseSize: segBaseSize,
-			SessionID:       sessionID,
-			UpdatedAt:       time.Now().Unix(),
+			RelPath:     relPath,
+			Status:      state.StatusSynced,
+			SyncedSize:  totalSize,
+			SyncedMtime: expectedMtime,
+			SHA256:      totalSHA,
+			RemoteKey:   finalKey,
+			UpdatedAt:   time.Now().Unix(),
 		}); err != nil {
 			return err
 		}
@@ -1604,8 +1634,14 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 
 	sortPendingObjects(pendingObjs)
 	total := len(pendingObjs)
-	var lastFile string
-	var lastSize int64
+	var (
+		lastFile      string
+		lastSize      int64
+		lastBytesDone int64
+		lastFinalized = true
+		lastSegIdx    int
+		lastSegTot    int
+	)
 
 	for idx, obj := range pendingObjs {
 		if err := taskCtx.Err(); err != nil {
@@ -1774,10 +1810,26 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 		}
 
 		lastFile = logicalRel
+		lastFinalized = res.Finalized
 		if res.Finalized {
 			lastSize = res.FinalSize
+			lastBytesDone = res.FinalSize
+			lastSegIdx = 0
+			lastSegTot = 0
 		} else {
 			lastSize = displayTotal
+			if res.Segmented {
+				lastBytesDone = obj.SegmentOffset + obj.Size
+				if lastBytesDone > lastSize {
+					lastBytesDone = lastSize
+				}
+				lastSegIdx = res.SegmentIndex
+				lastSegTot = res.SegmentTotal
+			} else {
+				lastBytesDone = displayTotal
+				lastSegIdx = 0
+				lastSegTot = 0
+			}
 		}
 		e.emitFilesChanged()
 	}
@@ -1791,16 +1843,23 @@ func (e *Engine) executeDownloadCheck(parentCtx context.Context, skipIfActive bo
 		p.Role = config.RoleDownloader
 		p.Phase = PhaseCompleted
 		p.CurrentFile = lastFile
-		p.BytesDone = lastSize
 		p.BytesTotal = lastSize
 		p.SpeedBPS = 0
 		p.QueueCompleted = total
 		p.QueueTotal = total
 		p.QueueRemaining = 0
-		p.SegmentIndex = 0
-		p.SegmentTotal = 0
 		p.UploadThreads = 0
-		p.Message = "已接收校验并从 R2 清理中转文件"
+		if !lastFinalized && lastSegTot >= 2 {
+			p.BytesDone = lastBytesDone
+			p.SegmentIndex = lastSegIdx
+			p.SegmentTotal = lastSegTot
+			p.Message = fmt.Sprintf("分段 %d/%d 已接收校验并拼接至临时文件，等待后续分段上传", lastSegIdx, lastSegTot)
+		} else {
+			p.BytesDone = lastSize
+			p.SegmentIndex = 0
+			p.SegmentTotal = 0
+			p.Message = "已接收校验并从 R2 清理中转文件"
+		}
 	})
 	return nil
 }

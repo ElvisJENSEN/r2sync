@@ -157,11 +157,31 @@ func NewManager(cfg config.Config, opts ManagerOptions) *Manager {
 		apiBase = defaultAPIBaseURL
 	}
 
+	requireHTTPS := strings.HasPrefix(strings.ToLower(apiBase), "https://")
 	client := opts.HTTPClient
 	if client == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.ResponseHeaderTimeout = 15 * time.Second
-		client = &http.Client{Transport: tr}
+		tr := &http.Transport{
+			ResponseHeaderTimeout: 15 * time.Second,
+		}
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr = base.Clone()
+			tr.ResponseHeaderTimeout = 15 * time.Second
+		}
+		client = &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				if requireHTTPS && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("refusing redirect to non-HTTPS URL scheme %q", req.URL.Scheme)
+				}
+				if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("refusing HTTPS downgrade redirect to %q", req.URL.Scheme)
+				}
+				return nil
+			},
+		}
 	}
 
 	cacheDir := strings.TrimSpace(opts.CacheDir)
@@ -227,10 +247,11 @@ func (m *Manager) Start() {
 	m.started = true
 	goos := m.goos
 	exePath := m.executablePath
+	cacheDir := m.cacheDir
 	m.wg.Add(1)
 	m.mu.Unlock()
 
-	CleanupStaleBackups(goos, exePath)
+	CleanupStaleBackups(goos, exePath, cacheDir)
 	go m.backgroundLoop()
 }
 
@@ -252,6 +273,10 @@ func (m *Manager) Close() {
 func (m *Manager) UpdateConfig(cfg config.Config) {
 	norm := cfg.Normalized()
 	wake := false
+	var (
+		statusToEmit *UpdateStatus
+		statusCb     func(UpdateStatus)
+	)
 
 	m.mu.Lock()
 	prev := m.cfg
@@ -260,11 +285,35 @@ func (m *Manager) UpdateConfig(cfg config.Config) {
 		m.pendingRelease = nil
 		m.pendingPkg = nil
 	}
+	if prev.AutoUpdate && !norm.AutoUpdate {
+		m.pendingPkg = nil
+		if m.status.State == StateWaitingIdle {
+			verLabel := m.status.LatestVersion
+			if verLabel == "" && m.pendingRelease != nil {
+				verLabel = m.pendingRelease.tag
+			}
+			next := m.status
+			next.State = StateAvailable
+			next.DownloadedBytes = 0
+			if verLabel != "" {
+				next.Message = fmt.Sprintf("发现新版本 %s（自动更新已关闭，可手动点击立即更新）", verLabel)
+			} else {
+				next.Message = "发现新版本（自动更新已关闭，可手动点击立即更新）"
+			}
+			m.status = next
+			cp := next
+			statusToEmit = &cp
+			statusCb = m.onStatus
+		}
+	}
 	if !prev.AutoUpdate && norm.AutoUpdate {
 		wake = true
 	}
 	m.mu.Unlock()
 
+	if statusCb != nil && statusToEmit != nil {
+		statusCb(*statusToEmit)
+	}
 	if wake {
 		select {
 		case m.cfgWakeCh <- struct{}{}:
@@ -369,11 +418,25 @@ func (m *Manager) CheckNow(ctx context.Context) (UpdateStatus, error) {
 	// Avoid re-downloading an already verified package for the same release.
 	if existingPkg != nil && existingPkg.release.tag == rel.tag && existingPkg.release.asset.Name == rel.asset.Name {
 		if _, err := os.Stat(existingPkg.localPath); err == nil {
+			if !m.autoUpdateEnabled() {
+				st := m.setStatus(UpdateStatus{
+					State:          StateAvailable,
+					CurrentVersion: curVer,
+					LatestVersion:  rel.tag,
+					ReleaseURL:     rel.htmlURL,
+					ReleaseNotes:   rel.notes,
+					AssetName:      rel.asset.Name,
+					TotalBytes:     rel.asset.Size,
+					Message:        fmt.Sprintf("发现新版本 %s（自动更新已关闭，可手动点击立即更新）", rel.tag),
+					CheckedAt:      rel.checkedAt,
+				})
+				return st, nil
+			}
 			return m.applyOrWait(ctx, existingPkg)
 		}
 	}
 
-	return m.downloadAndApplyRelease(ctx, rel)
+	return m.downloadAndApplyRelease(ctx, rel, true)
 }
 
 // DownloadAndApply downloads (if not already cached and verified) and applies the
@@ -447,7 +510,7 @@ func (m *Manager) DownloadAndApply(ctx context.Context) (UpdateStatus, error) {
 		rel = &relCopy
 	}
 
-	return m.downloadAndApplyRelease(ctx, *rel)
+	return m.downloadAndApplyRelease(ctx, *rel, false)
 }
 
 // NotifyIdle applies a verified package parked in StateWaitingIdle once the sync engine
@@ -531,6 +594,12 @@ func (m *Manager) autoUpdateEnabled() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.cfg.AutoUpdate
+}
+
+func (m *Manager) requireHTTPS() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.HasPrefix(strings.ToLower(m.apiBaseURL), "https://")
 }
 
 func (m *Manager) beginOp() error {
@@ -646,7 +715,7 @@ func (m *Manager) fetchLatestRelease(ctx context.Context) (resolvedRelease, stri
 	}, "", nil
 }
 
-func (m *Manager) downloadAndApplyRelease(ctx context.Context, rel resolvedRelease) (UpdateStatus, error) {
+func (m *Manager) downloadAndApplyRelease(ctx context.Context, rel resolvedRelease, respectAutoUpdate bool) (UpdateStatus, error) {
 	m.mu.Lock()
 	curVer := m.currentVersion
 	m.mu.Unlock()
@@ -681,6 +750,21 @@ func (m *Manager) downloadAndApplyRelease(ctx context.Context, rel resolvedRelea
 			CheckedAt:      rel.checkedAt,
 		})
 		return st, err
+	}
+
+	if respectAutoUpdate && !m.autoUpdateEnabled() {
+		st := m.setStatus(UpdateStatus{
+			State:          StateAvailable,
+			CurrentVersion: curVer,
+			LatestVersion:  rel.tag,
+			ReleaseURL:     rel.htmlURL,
+			ReleaseNotes:   rel.notes,
+			AssetName:      rel.asset.Name,
+			TotalBytes:     rel.asset.Size,
+			Message:        fmt.Sprintf("发现新版本 %s（自动更新已关闭，可手动点击立即更新）", rel.tag),
+			CheckedAt:      rel.checkedAt,
+		})
+		return st, nil
 	}
 
 	pkg := &verifiedPackage{
@@ -790,9 +874,18 @@ func (m *Manager) applyVerifiedPackage(ctx context.Context, pkg *verifiedPackage
 	}
 
 	m.mu.Lock()
+	cacheDir := m.cacheDir
 	m.pendingPkg = nil
 	m.pendingRelease = nil
 	m.mu.Unlock()
+
+	if pkg.localPath != "" {
+		updatesRoot := filepath.Clean(filepath.Join(cacheDir, "updates"))
+		stageDir := filepath.Clean(filepath.Dir(pkg.localPath))
+		if isStrictlyWithinDir(updatesRoot, stageDir) {
+			_ = os.RemoveAll(stageDir)
+		}
+	}
 
 	if onRestart == nil {
 		onRestart = func(p string) error {
@@ -830,7 +923,7 @@ func (m *Manager) applyVerifiedPackage(ctx context.Context, pkg *verifiedPackage
 
 func (m *Manager) resolveExpectedSHA256(ctx context.Context, rel resolvedRelease) (string, error) {
 	if rel.checksumAsset != nil {
-		dlURL, err := validateDownloadURL(rel.checksumAsset.BrowserDownloadURL)
+		dlURL, err := validateDownloadURL(rel.checksumAsset.BrowserDownloadURL, m.requireHTTPS())
 		if err != nil {
 			return "", fmt.Errorf("checksums.txt 下载地址无效: %w", err)
 		}
@@ -865,7 +958,7 @@ func (m *Manager) resolveExpectedSHA256(ctx context.Context, rel resolvedRelease
 }
 
 func (m *Manager) downloadAndVerifyAsset(ctx context.Context, rel resolvedRelease, expectedSHA string) (string, error) {
-	dlURL, err := validateDownloadURL(rel.asset.BrowserDownloadURL)
+	dlURL, err := validateDownloadURL(rel.asset.BrowserDownloadURL, m.requireHTTPS())
 	if err != nil {
 		return "", fmt.Errorf("更新包下载地址无效: %w", err)
 	}
@@ -1085,12 +1178,17 @@ func isValidSHA256Hex(s string) bool {
 	return true
 }
 
-func validateDownloadURL(raw string) (string, error) {
+func validateDownloadURL(raw string, requireHTTPS bool) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return "", err
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(u.Scheme)
+	if requireHTTPS {
+		if scheme != "https" {
+			return "", fmt.Errorf("HTTPS required for URL scheme %q", u.Scheme)
+		}
+	} else if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("unsupported URL scheme %q", u.Scheme)
 	}
 	if u.Host == "" {

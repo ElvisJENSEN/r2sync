@@ -430,8 +430,12 @@ func TestUpdaterChecksumGuardIdleGateAndRollback(t *testing.T) {
 		mu.Lock()
 		gotRestart := restartPath
 		mu.Unlock()
-		if gotRestart != appPath {
-			t.Fatalf("OnRestart target = %q, want %q", gotRestart, appPath)
+		wantAppPath, err := resolveExecutablePath(appPath)
+		if err != nil {
+			wantAppPath = appPath
+		}
+		if gotRestart != wantAppPath {
+			t.Fatalf("OnRestart target = %q, want %q", gotRestart, wantAppPath)
 		}
 
 		gotBin, err := os.ReadFile(exePath)
@@ -525,7 +529,7 @@ func TestUpdaterChecksumGuardIdleGateAndRollback(t *testing.T) {
 		}
 
 		// CleanupStaleBackups removes leftover .old file.
-		CleanupStaleBackups("windows", exePath)
+		CleanupStaleBackups("windows", exePath, "")
 		if _, err := os.Stat(staleOld); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected stale .old removed, err=%v", err)
 		}
@@ -609,8 +613,12 @@ func TestUpdaterChecksumGuardIdleGateAndRollback(t *testing.T) {
 		if st.State != StateApplying {
 			t.Fatalf("state after swap = %q, want %q", st.State, StateApplying)
 		}
-		if restartedTarget != exePath {
-			t.Fatalf("OnRestart target = %q, want %q", restartedTarget, exePath)
+		wantExePath, err := resolveExecutablePath(exePath)
+		if err != nil {
+			wantExePath = exePath
+		}
+		if restartedTarget != wantExePath {
+			t.Fatalf("OnRestart target = %q, want %q", restartedTarget, wantExePath)
 		}
 		got, err = os.ReadFile(exePath)
 		if err != nil {
@@ -891,8 +899,12 @@ func TestNotifyIdleRetriesWhenApplyReparksDuringConcurrentTask(t *testing.T) {
 
 	select {
 	case target := <-restarted:
-		if target != exePath {
-			t.Fatalf("OnRestart target = %q, want %q", target, exePath)
+		wantExePath, err := resolveExecutablePath(exePath)
+		if err != nil {
+			wantExePath = exePath
+		}
+		if target != wantExePath {
+			t.Fatalf("OnRestart target = %q, want %q", target, wantExePath)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for NotifyIdle defer to retry re-parked update (state=%q, busyCalls=%d)", mgr.Status().State, busyCalls.Load())
@@ -907,5 +919,326 @@ func TestNotifyIdleRetriesWhenApplyReparksDuringConcurrentTask(t *testing.T) {
 	}
 	if !bytes.Equal(gotBytes, newContent) {
 		t.Fatalf("updated exe = %q, want %q", gotBytes, newContent)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestUpdaterDisableAutoUpdateDisarmsWaitingIdleAndMidDownload(t *testing.T) {
+	t.Run("disabling_auto_update_disarms_waiting_idle_while_preserving_manual_apply", func(t *testing.T) {
+		tmp := t.TempDir()
+		exePath := filepath.Join(tmp, "r2sync.exe")
+		if err := os.WriteFile(exePath, []byte("win-v1.1.0"), 0o755); err != nil {
+			t.Fatalf("write exe: %v", err)
+		}
+		newContent := []byte("win-v1.2.0-disarm")
+		assets := map[string][]byte{
+			"r2sync-windows-amd64.exe": newContent,
+			"checksums.txt":            []byte(sha256Hex(newContent) + "  r2sync-windows-amd64.exe\n"),
+		}
+		srv := newReleaseServer(t, func(r *http.Request) (int, githubRelease) {
+			return http.StatusOK, githubRelease{
+				TagName: "v1.2.0",
+				Assets: []githubAsset{
+					{Name: "r2sync-windows-amd64.exe", BrowserDownloadURL: srvURL(r) + "/download/r2sync-windows-amd64.exe", Size: int64(len(newContent))},
+					{Name: "checksums.txt", BrowserDownloadURL: srvURL(r) + "/download/checksums.txt"},
+				},
+			}
+		}, assets)
+
+		var (
+			busy     atomic.Bool
+			restarts atomic.Int32
+			mu       sync.Mutex
+			statuses []UpdateStatus
+		)
+		busy.Store(true)
+
+		cfg := config.DefaultConfig()
+		cfg.AutoUpdate = true
+		mgr := NewManager(cfg, ManagerOptions{
+			CurrentVersion: "v1.1.0",
+			APIBaseURL:     srv.URL,
+			CacheDir:       filepath.Join(tmp, "cache"),
+			GOOS:           "windows",
+			GOARCH:         "amd64",
+			ExecutablePath: exePath,
+			IsBusy:         busy.Load,
+			OnStatus: func(st UpdateStatus) {
+				mu.Lock()
+				statuses = append(statuses, st)
+				mu.Unlock()
+			},
+			OnRestart: func(string) error {
+				restarts.Add(1)
+				return nil
+			},
+		})
+		defer mgr.Close()
+
+		st, err := mgr.CheckNow(context.Background())
+		if err != nil || st.State != StateWaitingIdle {
+			t.Fatalf("expected waiting_idle, got state=%q err=%v", st.State, err)
+		}
+
+		cfgOff := cfg
+		cfgOff.AutoUpdate = false
+		mgr.UpdateConfig(cfgOff)
+
+		if got := mgr.Status(); got.State != StateAvailable {
+			t.Fatalf("expected state transitioned to available, got %+v", got)
+		}
+		mu.Lock()
+		lastEmitted := statuses[len(statuses)-1]
+		mu.Unlock()
+		if lastEmitted.State != StateAvailable || !strings.Contains(lastEmitted.Message, "自动更新已关闭") {
+			t.Fatalf("expected emitted available status with disabled message, got %+v", lastEmitted)
+		}
+
+		// Going idle must NOT apply after AutoUpdate was disabled.
+		busy.Store(false)
+		mgr.NotifyIdle()
+		time.Sleep(60 * time.Millisecond)
+		if restarts.Load() != 0 {
+			t.Fatalf("expected 0 restarts after disarming waiting_idle, got %d", restarts.Load())
+		}
+
+		// Manual DownloadAndApply must still work using preserved pendingRelease.
+		st, err = mgr.DownloadAndApply(context.Background())
+		if err != nil || st.State != StateApplying || restarts.Load() != 1 {
+			t.Fatalf("expected manual DownloadAndApply to succeed, got state=%q err=%v restarts=%d", st.State, err, restarts.Load())
+		}
+	})
+
+	t.Run("disabling_auto_update_mid_download_parks_at_available", func(t *testing.T) {
+		tmp := t.TempDir()
+		exePath := filepath.Join(tmp, "r2sync.exe")
+		if err := os.WriteFile(exePath, []byte("win-v1.1.0"), 0o755); err != nil {
+			t.Fatalf("write exe: %v", err)
+		}
+		newContent := []byte("win-v1.2.0-mid-dl")
+		checksums := []byte(sha256Hex(newContent) + "  r2sync-windows-amd64.exe\n")
+
+		var (
+			mgr      *Manager
+			cfg      = config.DefaultConfig()
+			restarts atomic.Int32
+		)
+		cfg.AutoUpdate = true
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+				_ = json.NewEncoder(w).Encode(githubRelease{
+					TagName: "v1.2.0",
+					Assets: []githubAsset{
+						{Name: "r2sync-windows-amd64.exe", BrowserDownloadURL: "http://" + r.Host + "/download/r2sync-windows-amd64.exe", Size: int64(len(newContent))},
+						{Name: "checksums.txt", BrowserDownloadURL: "http://" + r.Host + "/download/checksums.txt"},
+					},
+				})
+			case r.URL.Path == "/download/checksums.txt":
+				_, _ = w.Write(checksums)
+			case r.URL.Path == "/download/r2sync-windows-amd64.exe":
+				// Disable AutoUpdate mid-download!
+				off := cfg
+				off.AutoUpdate = false
+				mgr.UpdateConfig(off)
+				_, _ = w.Write(newContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		mgr = NewManager(cfg, ManagerOptions{
+			CurrentVersion: "v1.1.0",
+			APIBaseURL:     srv.URL,
+			CacheDir:       filepath.Join(tmp, "cache"),
+			GOOS:           "windows",
+			GOARCH:         "amd64",
+			ExecutablePath: exePath,
+			OnRestart: func(string) error {
+				restarts.Add(1)
+				return nil
+			},
+		})
+		defer mgr.Close()
+
+		st, err := mgr.CheckNow(context.Background())
+		if err != nil {
+			t.Fatalf("CheckNow mid-download disable: %v", err)
+		}
+		if st.State != StateAvailable {
+			t.Fatalf("expected CheckNow to stop at available when AutoUpdate disabled mid-download, got %+v", st)
+		}
+		if restarts.Load() != 0 {
+			t.Fatalf("OnRestart must not run when AutoUpdate disabled mid-download")
+		}
+		got, _ := os.ReadFile(exePath)
+		if string(got) != "win-v1.1.0" {
+			t.Fatalf("exe must remain unchanged, got %q", got)
+		}
+	})
+}
+
+func TestUpdaterRejectsHTTPDownloadAndDowngradeWhenAPIIsHTTPS(t *testing.T) {
+	if _, err := validateDownloadURL("http://example.com/pkg.zip", true); err == nil {
+		t.Fatal("expected validateDownloadURL to reject http:// when requireHTTPS=true")
+	}
+	if _, err := validateDownloadURL("http://127.0.0.1:8080/pkg.zip", false); err != nil {
+		t.Fatalf("expected validateDownloadURL to allow http:// when requireHTTPS=false, got %v", err)
+	}
+
+	// Default client CheckRedirect must reject HTTPS -> HTTP downgrade.
+	cfg := config.DefaultConfig()
+	httpsMgr := NewManager(cfg, ManagerOptions{
+		CurrentVersion: "v1.1.0",
+		APIBaseURL:     "https://api.github.com",
+		CacheDir:       t.TempDir(),
+		GOOS:           "windows",
+		GOARCH:         "amd64",
+		ExecutablePath: filepath.Join(t.TempDir(), "r2sync.exe"),
+	})
+	defer httpsMgr.Close()
+
+	prevReq, _ := http.NewRequest(http.MethodGet, "https://github.com/release.exe", nil)
+	httpReq, _ := http.NewRequest(http.MethodGet, "http://evil.example/release.exe", nil)
+	if err := httpsMgr.httpClient.CheckRedirect(httpReq, []*http.Request{prevReq}); err == nil {
+		t.Fatal("expected CheckRedirect to reject HTTPS -> HTTP downgrade")
+	}
+
+	// CheckNow against https:// API returning http:// asset URL must refuse before fetching asset.
+	var fetchedHTTPAsset atomic.Bool
+	httpsMgr.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Scheme == "http" {
+				fetchedHTTPAsset.Store(true)
+				return nil, errors.New("must not fetch plaintext http asset")
+			}
+			body, _ := json.Marshal(githubRelease{
+				TagName: "v1.2.0",
+				Assets: []githubAsset{
+					{
+						Name:               "r2sync-windows-amd64.exe",
+						BrowserDownloadURL: "http://downloads.example/r2sync-windows-amd64.exe",
+						Size:               12,
+						Digest:             "sha256:" + strings.Repeat("a", 64),
+					},
+				},
+			})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       newReadCloser(body),
+			}, nil
+		}),
+	}
+	st, err := httpsMgr.CheckNow(context.Background())
+	if err == nil || st.State != StateError || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("expected HTTPS validation error, got state=%q err=%v", st.State, err)
+	}
+	if fetchedHTTPAsset.Load() {
+		t.Fatal("plaintext http asset URL must not be requested when apiBaseURL is https://")
+	}
+}
+
+func newReadCloser(data []byte) *bytesReadCloser {
+	return &bytesReadCloser{Reader: bytes.NewReader(data)}
+}
+
+type bytesReadCloser struct {
+	*bytes.Reader
+}
+
+func (b *bytesReadCloser) Close() error { return nil }
+
+func TestCleanupStaleBackupsRemovesStaleUpdatesDirAndAppliedStageDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink executable resolution test")
+	}
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	staleDir := filepath.Join(cacheDir, "updates", "v1.0.9")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatalf("mkdir staleDir: %v", err)
+	}
+	staleFile := filepath.Join(staleDir, "stale.exe")
+	if err := os.WriteFile(staleFile, []byte("old"), 0o600); err != nil {
+		t.Fatalf("write stale file: %v", err)
+	}
+
+	realExe := filepath.Join(tmp, "real-r2sync.exe")
+	if err := os.WriteFile(realExe, []byte("win-v1.1.0"), 0o755); err != nil {
+		t.Fatalf("write realExe: %v", err)
+	}
+	staleOld := realExe + ".old"
+	if err := os.WriteFile(staleOld, []byte("stale-old"), 0o755); err != nil {
+		t.Fatalf("write staleOld: %v", err)
+	}
+	linkExe := filepath.Join(tmp, "link-r2sync.exe")
+	if err := os.Symlink(realExe, linkExe); err != nil {
+		t.Fatalf("symlink exe: %v", err)
+	}
+
+	// CleanupStaleBackups resolves symlinked exePath and cleans <cacheDir>/updates/*.
+	CleanupStaleBackups("windows", linkExe, cacheDir)
+	if _, err := os.Stat(staleOld); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected symlink-resolved .old removed, err=%v", err)
+	}
+	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale updates dir removed, err=%v", err)
+	}
+
+	// Applying a new update also removes <cacheDir>/updates/<tag> afterwards.
+	newContent := []byte("win-v1.2.0-cleaned")
+	assets := map[string][]byte{
+		"r2sync-windows-amd64.exe": newContent,
+		"checksums.txt":            []byte(sha256Hex(newContent) + "  r2sync-windows-amd64.exe\n"),
+	}
+	srv := newReleaseServer(t, func(r *http.Request) (int, githubRelease) {
+		return http.StatusOK, githubRelease{
+			TagName: "v1.2.0",
+			Assets: []githubAsset{
+				{Name: "r2sync-windows-amd64.exe", BrowserDownloadURL: srvURL(r) + "/download/r2sync-windows-amd64.exe", Size: int64(len(newContent))},
+				{Name: "checksums.txt", BrowserDownloadURL: srvURL(r) + "/download/checksums.txt"},
+			},
+		}
+	}, assets)
+
+	cfg := config.DefaultConfig()
+	cfg.AutoUpdate = true
+	var restarted string
+	mgr := NewManager(cfg, ManagerOptions{
+		CurrentVersion: "v1.1.0",
+		APIBaseURL:     srv.URL,
+		CacheDir:       cacheDir,
+		GOOS:           "windows",
+		GOARCH:         "amd64",
+		ExecutablePath: linkExe,
+		OnRestart: func(target string) error {
+			restarted = target
+			return nil
+		},
+	})
+	defer mgr.Close()
+
+	st, err := mgr.CheckNow(context.Background())
+	if err != nil || st.State != StateApplying {
+		t.Fatalf("expected applying state, got state=%q err=%v", st.State, err)
+	}
+	wantReal, _ := filepath.EvalSymlinks(realExe)
+	if restarted != wantReal {
+		t.Fatalf("expected OnRestart with resolved path %q, got %q", wantReal, restarted)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "updates", "v1.2.0")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected applied staging dir removed, err=%v", err)
+	}
+	got, _ := os.ReadFile(realExe)
+	if !bytes.Equal(got, newContent) {
+		t.Fatalf("realExe content = %q, want %q", got, newContent)
 	}
 }

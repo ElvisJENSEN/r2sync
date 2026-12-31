@@ -19,6 +19,7 @@ type SyncStatus string
 const (
 	StatusWaitingRemote SyncStatus = "waiting_remote"
 	StatusSynced        SyncStatus = "synced"
+	StatusFailed        SyncStatus = "failed"
 )
 
 // FileRecord stores synchronization state for a single relative file path under a sync root.

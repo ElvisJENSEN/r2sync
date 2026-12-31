@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -730,10 +731,14 @@ func TestAppVersionAndUpdateBindings(t *testing.T) {
 		t.Fatalf("StartDownload: %v", err)
 	}
 
+	wantExePath := exePath
+	if resolved, evalErr := filepath.EvalSymlinks(exePath); evalErr == nil {
+		wantExePath = resolved
+	}
 	waitForCondition(t, 5*time.Second, "update automatically applied after task became idle", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return restartedTarget == exePath
+		return restartedTarget == wantExePath
 	})
 
 	gotBytes, err := os.ReadFile(exePath)
@@ -742,5 +747,120 @@ func TestAppVersionAndUpdateBindings(t *testing.T) {
 	}
 	if !bytes.Equal(gotBytes, newExeBytes) {
 		t.Fatalf("updated exe content = %q, want %q", gotBytes, newExeBytes)
+	}
+}
+
+func TestAppShutdownDoesNotTriggerWaitingIdleUpdate(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "payload.bin"), []byte("active-during-shutdown"), 0o644); err != nil {
+		t.Fatalf("write payload.bin: %v", err)
+	}
+
+	exePath := filepath.Join(tmp, "r2sync.exe")
+	origExe := []byte("old-app-v1.1.0")
+	if err := os.WriteFile(exePath, origExe, 0o755); err != nil {
+		t.Fatalf("write fake exe: %v", err)
+	}
+	newExeBytes := []byte("new-app-v1.2.0")
+	newExeHash := sha256.Sum256(newExeBytes)
+	checksums := hex.EncodeToString(newExeHash[:]) + "  r2sync-windows-amd64.exe\n"
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/ElvisJENSEN/r2sync/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.0",
+				"html_url": "https://github.com/ElvisJENSEN/r2sync/releases/tag/v1.2.0",
+				"assets": []map[string]any{
+					{
+						"name":                 "r2sync-windows-amd64.exe",
+						"browser_download_url": srv.URL + "/download/r2sync-windows-amd64.exe",
+						"size":                 len(newExeBytes),
+					},
+					{
+						"name":                 "checksums.txt",
+						"browser_download_url": srv.URL + "/download/checksums.txt",
+						"size":                 len(checksums),
+					},
+				},
+			})
+		case "/download/r2sync-windows-amd64.exe":
+			_, _ = w.Write(newExeBytes)
+		case "/download/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var restarts atomic.Int32
+	a, err := NewAppWithOptions(Options{
+		ConfigPath: filepath.Join(tmp, "cfg.json"),
+		StorePath:  filepath.Join(tmp, "state.json"),
+		RawFactory: func(cfg config.Config) (r2.RawS3API, error) { return newMemS3(), nil },
+		EngineOptions: syncer.EngineOptions{
+			SettleWindow:            25 * time.Millisecond,
+			WatcherTickInterval:     10 * time.Millisecond,
+			InitialHeadPollInterval: 20 * time.Millisecond,
+		},
+		UpdaterOptions: &updater.ManagerOptions{
+			APIBaseURL:     srv.URL,
+			CacheDir:       filepath.Join(tmp, "cache"),
+			GOOS:           "windows",
+			GOARCH:         "amd64",
+			ExecutablePath: exePath,
+			InitialDelay:   time.Hour,
+			CheckInterval:  time.Hour,
+			OnRestart: func(string) error {
+				restarts.Add(1)
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAppWithOptions: %v", err)
+	}
+
+	if err := a.SaveConfig(config.Config{
+		Role:            config.RoleUploader,
+		SyncDir:         srcDir,
+		AccountID:       "acct-1",
+		AccessKeyID:     "ak-1",
+		SecretAccessKey: "sk-1",
+		BucketName:      "relay-bucket",
+		Prefix:          "sync-relay/",
+		AutoUpdate:      true,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	if err := a.StartUpload([]string{"payload.bin"}); err != nil {
+		t.Fatalf("StartUpload: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "uploader waiting_remote", func() bool {
+		return a.GetTaskProgress().Phase == syncer.PhaseWaitingRemote
+	})
+
+	st, err := a.CheckForUpdate()
+	if err != nil || st.State != updater.StateWaitingIdle {
+		t.Fatalf("expected waiting_idle update while uploading, got state=%q err=%v", st.State, err)
+	}
+
+	a.Shutdown(context.Background())
+	time.Sleep(80 * time.Millisecond)
+
+	if restarts.Load() != 0 {
+		t.Fatalf("App.Shutdown must not trigger waiting_idle update apply/restart, got %d restarts", restarts.Load())
+	}
+	gotExe, err := os.ReadFile(exePath)
+	if err != nil || !bytes.Equal(gotExe, origExe) {
+		t.Fatalf("exe must stay untouched on shutdown, got %q (err=%v)", gotExe, err)
 	}
 }

@@ -36,25 +36,43 @@ func (e *ManualRequiredError) Unwrap() error {
 }
 
 // CleanupStaleBackups removes leftover .old backup files/bundles from a previous
-// self-update on a best-effort basis.
-func CleanupStaleBackups(goos, exePath string) {
-	if strings.TrimSpace(exePath) == "" {
+// self-update and stale staged update downloads under <cacheDir>/updates on a best-effort basis.
+func CleanupStaleBackups(goos, exePath, cacheDir string) {
+	if resolved, err := resolveExecutablePath(exePath); err == nil {
+		switch strings.ToLower(strings.TrimSpace(goos)) {
+		case "darwin":
+			if appPath, ok := locateMacAppBundle(resolved); ok {
+				_ = os.RemoveAll(appPath + ".old")
+			}
+		default:
+			_ = os.Remove(resolved + ".old")
+		}
+	}
+
+	if trimmedCache := strings.TrimSpace(cacheDir); trimmedCache != "" {
+		updatesDir := filepath.Join(filepath.Clean(trimmedCache), "updates")
+		if entries, err := os.ReadDir(updatesDir); err == nil {
+			for _, entry := range entries {
+				_ = os.RemoveAll(filepath.Join(updatesDir, entry.Name()))
+			}
+		}
+	}
+}
+
+func resolveExecutablePath(exePath string) (string, error) {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
 		resolved, err := os.Executable()
 		if err != nil {
-			return
+			return "", err
 		}
-		exePath = resolved
+		trimmed = resolved
 	}
-	exePath = filepath.Clean(exePath)
-
-	switch strings.ToLower(strings.TrimSpace(goos)) {
-	case "darwin":
-		if appPath, ok := locateMacAppBundle(exePath); ok {
-			_ = os.RemoveAll(appPath + ".old")
-		}
-	default:
-		_ = os.Remove(exePath + ".old")
+	clean := filepath.Clean(trimmed)
+	if realPath, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(realPath), nil
 	}
+	return clean, nil
 }
 
 // DefaultRelaunch spawns a detached relaunch of the updated app bundle (macOS)
@@ -83,14 +101,11 @@ func DefaultRelaunch(goos, targetPath string) error {
 }
 
 func applyUpdatePackage(pkgPath, goos, exePath string) (string, error) {
-	if strings.TrimSpace(exePath) == "" {
-		resolved, err := os.Executable()
-		if err != nil {
-			return "", fmt.Errorf("resolve executable path: %w", err)
-		}
-		exePath = resolved
+	resolvedExe, err := resolveExecutablePath(exePath)
+	if err != nil {
+		return "", fmt.Errorf("resolve executable path: %w", err)
 	}
-	exePath = filepath.Clean(exePath)
+	exePath = resolvedExe
 
 	switch strings.ToLower(strings.TrimSpace(goos)) {
 	case "darwin":

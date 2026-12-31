@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { bridge } from '../bridge';
 import type { Config, QuotaSnapshot, UpdateStatus } from '../types';
 import { formatDecimalGB, formatOpsWan } from './QuotaMeters';
 import { formatTransferBytes } from './TaskProgressCard';
@@ -591,15 +592,14 @@ export function SettingsModal({
               </div>
 
               {safeReleaseUrl && (
-                <a
-                  href={safeReleaseUrl}
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={() => bridge.openExternalUrl(safeReleaseUrl)}
                   className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:text-sky-800 hover:underline"
                 >
                   <span>查看 Release</span>
                   <ExternalLink className="h-3 w-3" />
-                </a>
+                </button>
               )}
             </div>
           </div>

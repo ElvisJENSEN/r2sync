@@ -109,7 +109,11 @@ func ParseSegmentRelPath(rawRel string) (logicalRel string, segIndex int, segTot
 	if err != nil || total <= 0 || idx > total {
 		return rawRel, 0, 0, false
 	}
-	return rawRel[:markerIdx], idx, total, true
+	logical := rawRel[:markerIdx]
+	if strings.HasSuffix(logical, "/") || strings.HasSuffix(logical, "\\") {
+		return rawRel, 0, 0, false
+	}
+	return logical, idx, total, true
 }
 
 func isAllASCIIDigits(s string) bool {

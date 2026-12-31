@@ -272,13 +272,13 @@ func (a *App) Startup(ctx context.Context) {
 	a.mu.Unlock()
 }
 
-// Shutdown cleanly stops background watchers, auto-pollers, updater, and in-flight transfer tasks.
+// Shutdown cleanly stops background updater, watchers, auto-pollers, and in-flight transfer tasks.
 func (a *App) Shutdown(ctx context.Context) {
-	if a.engine != nil {
-		_ = a.engine.Close()
-	}
 	if a.updater != nil {
 		a.updater.Close()
+	}
+	if a.engine != nil {
+		_ = a.engine.Close()
 	}
 	a.wg.Wait()
 }

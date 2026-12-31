@@ -35,6 +35,8 @@ type partMeta struct {
 	OrigMtime         int64  `json:"origMtime,omitempty"`
 	SegmentTotal      int    `json:"segmentTotal,omitempty"`
 	CompletedSegments int    `json:"completedSegments,omitempty"`
+	CompletedBytes    int64  `json:"completedBytes,omitempty"`
+	Finalized         bool   `json:"finalized,omitempty"`
 	CurrentSegIndex   int    `json:"currentSegIndex,omitempty"`
 	CurrentSegOffset  int64  `json:"currentSegOffset,omitempty"`
 	CurrentSegSize    int64  `json:"currentSegSize,omitempty"`
@@ -617,6 +619,9 @@ func (m *TransferManager) downloadSegmentedObject(
 	if obj.SegmentIndex == 1 && obj.SegmentOffset != 0 {
 		return DownloadResult{}, fmt.Errorf("remote segment 1 of %q must start at offset 0, got %d", cleanKey, obj.SegmentOffset)
 	}
+	if obj.SegmentIndex == obj.SegmentTotal && obj.SegmentOffset+obj.Size != obj.TotalSize {
+		return DownloadResult{}, fmt.Errorf("final segment %q bounds offset=%d + size=%d != totalSize=%d", cleanKey, obj.SegmentOffset, obj.Size, obj.TotalSize)
+	}
 	expectedTotalSHA := strings.ToLower(strings.TrimSpace(obj.TotalSHA256))
 	if obj.SegmentIndex == obj.SegmentTotal && expectedTotalSHA == "" {
 		return DownloadResult{}, fmt.Errorf("final segment %q is missing total-sha256 metadata", cleanKey)
@@ -649,6 +654,53 @@ func (m *TransferManager) downloadSegmentedObject(
 		FinalSHA256:    expectedTotalSHA,
 	}
 
+	// Post-rename / before-DeleteObject recovery: if the final segment already assembled and
+	// renamed onto dstPath while DeleteObject failed (leaving finalized meta or no meta),
+	// verify dstPath size + whole-file SHA-256 before deleting the final segment from R2.
+	if obj.SegmentIndex == obj.SegmentTotal && (!hasMeta || (sameSession && pm.Finalized)) {
+		if _, partErr := os.Stat(partPath); errors.Is(partErr, os.ErrNotExist) {
+			if dstInfo, dstErr := os.Stat(dstPath); dstErr == nil && !dstInfo.IsDir() {
+				if dstInfo.Size() == obj.TotalSize {
+					gotTotalSHA, gotTotalSize, hashErr := ComputeFileSHA256(ctx, dstPath, func(done, total int64) {
+						emit("verifying", done, total)
+					})
+					if hashErr != nil {
+						return DownloadResult{}, fmt.Errorf("verify already-assembled file %q: %w", dstPath, hashErr)
+					}
+					if gotTotalSize == obj.TotalSize && strings.EqualFold(gotTotalSHA, expectedTotalSHA) {
+						if origMtime > 0 {
+							mtime := time.Unix(origMtime, 0)
+							_ = os.Chtimes(dstPath, mtime, mtime)
+						}
+						res := DownloadResult{
+							DestPath:       dstPath,
+							LogicalRelPath: logicalRel,
+							Segmented:      true,
+							SegmentIndex:   obj.SegmentIndex,
+							SegmentTotal:   obj.SegmentTotal,
+							Finalized:      true,
+							FinalSize:      gotTotalSize,
+							FinalSHA256:    gotTotalSHA,
+						}
+						if err := m.raw.DeleteObject(ctx, cleanKey); err != nil {
+							return res, fmt.Errorf("delete final remote segment %q after verified assembly: %w", cleanKey, err)
+						}
+						if hasMeta {
+							_ = os.Remove(metaPath)
+						}
+						return res, nil
+					}
+				}
+				if sameSession && pm.Finalized {
+					return DownloadResult{}, fmt.Errorf(
+						"already-assembled file %q does not match expected final size/sha256 for segment %d/%d",
+						dstPath, obj.SegmentIndex, obj.SegmentTotal,
+					)
+				}
+			}
+		}
+	}
+
 	// Idempotent cleanup: segment was already written and verified into .r2sync.part,
 	// so verify the local range hash without re-downloading and delete from R2.
 	if sameSession && obj.SegmentIndex <= pm.CompletedSegments {
@@ -678,16 +730,24 @@ func (m *TransferManager) downloadSegmentedObject(
 	}
 
 	var (
-		completedBefore int
-		segResumeOffset int64
+		completedBefore      int
+		completedBytesBefore int64
+		segResumeOffset      int64
 	)
 	switch {
 	case sameSession && obj.SegmentIndex == pm.CompletedSegments+1:
+		if pm.CompletedSegments > 0 && pm.CompletedBytes > 0 && obj.SegmentOffset != pm.CompletedBytes {
+			return DownloadResult{}, fmt.Errorf(
+				"non-contiguous segment %d/%d for %q: offset %d != completedBytes %d",
+				obj.SegmentIndex, obj.SegmentTotal, logicalRel, obj.SegmentOffset, pm.CompletedBytes,
+			)
+		}
 		st, err := os.Stat(partPath)
 		if err != nil || st.IsDir() || st.Size() < obj.SegmentOffset {
 			return DownloadResult{}, fmt.Errorf("part file %q is missing prior segments before offset %d", partPath, obj.SegmentOffset)
 		}
 		completedBefore = pm.CompletedSegments
+		completedBytesBefore = pm.CompletedBytes
 		if pm.CurrentSegIndex == obj.SegmentIndex &&
 			pm.CurrentSegOffset == obj.SegmentOffset &&
 			pm.CurrentSegSize == obj.Size &&
@@ -699,6 +759,7 @@ func (m *TransferManager) downloadSegmentedObject(
 		}
 	case !sameSession && obj.SegmentIndex == 1:
 		completedBefore = 0
+		completedBytesBefore = 0
 		segResumeOffset = 0
 	default:
 		expectedIdx := 1
@@ -719,6 +780,7 @@ func (m *TransferManager) downloadSegmentedObject(
 		OrigMtime:         origMtime,
 		SegmentTotal:      obj.SegmentTotal,
 		CompletedSegments: completedBefore,
+		CompletedBytes:    completedBytesBefore,
 		CurrentSegIndex:   obj.SegmentIndex,
 		CurrentSegOffset:  obj.SegmentOffset,
 		CurrentSegSize:    obj.Size,
@@ -768,6 +830,7 @@ func (m *TransferManager) downloadSegmentedObject(
 
 	doneMeta := inProgressMeta
 	doneMeta.CompletedSegments = obj.SegmentIndex
+	doneMeta.CompletedBytes = obj.SegmentOffset + obj.Size
 	if err := writePartMeta(metaPath, doneMeta); err != nil {
 		return DownloadResult{}, fmt.Errorf("update completed segment meta %q: %w", metaPath, err)
 	}
@@ -805,10 +868,24 @@ func (m *TransferManager) finalizeSegmentedPart(
 		)
 	}
 
+	finalMeta := partMeta{
+		Mode:              "segmented",
+		SessionID:         strings.TrimSpace(obj.SegmentID),
+		TotalSHA256:       expectedTotalSHA,
+		TotalSize:         obj.TotalSize,
+		OrigMtime:         origMtime,
+		SegmentTotal:      obj.SegmentTotal,
+		CompletedSegments: obj.SegmentTotal,
+		CompletedBytes:    obj.TotalSize,
+		Finalized:         true,
+	}
+	if err := writePartMeta(metaPath, finalMeta); err != nil {
+		return DownloadResult{}, fmt.Errorf("write finalized segment meta %q: %w", metaPath, err)
+	}
+
 	if err := os.Rename(partPath, dstPath); err != nil {
 		return DownloadResult{}, fmt.Errorf("rename assembled part %q to %q: %w", partPath, dstPath, err)
 	}
-	_ = os.Remove(metaPath)
 
 	if origMtime > 0 {
 		mtime := time.Unix(origMtime, 0)
@@ -828,6 +905,7 @@ func (m *TransferManager) finalizeSegmentedPart(
 	if err := m.raw.DeleteObject(ctx, cleanKey); err != nil {
 		return res, fmt.Errorf("delete final remote segment %q after verified assembly: %w", cleanKey, err)
 	}
+	_ = os.Remove(metaPath)
 	return res, nil
 }
 

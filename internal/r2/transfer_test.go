@@ -1757,6 +1757,8 @@ func TestFormatAndParseSegmentRelPath(t *testing.T) {
 		".r2seg.000001_of_000003",
 		"movies/demo.mkv.r2seg.1_of_3",
 		"movies/demo.mkv.r2seg.abcdef_of_000003",
+		"dir/.r2seg.000001_of_000002",
+		`dir\.r2seg.000001_of_000002`,
 	} {
 		if _, _, _, ok := ParseSegmentRelPath(nonSeg); ok {
 			t.Fatalf("expected ParseSegmentRelPath(%q) ok=false", nonSeg)
@@ -2004,4 +2006,228 @@ func TestDownloadSegmentRollbackAndIdempotentCleanup(t *testing.T) {
 	if _, stillOnR2 := fake.objects[seg2Key]; !stillOnR2 {
 		t.Fatal("corrupted seg2 must remain on R2")
 	}
+}
+
+type deleteFailRawS3 struct {
+	*fakeRawS3
+	failDelete atomic.Bool
+}
+
+func (d *deleteFailRawS3) DeleteObject(ctx context.Context, key string) error {
+	if d.failDelete.Load() {
+		return errors.New("simulated transient DeleteObject error")
+	}
+	return d.fakeRawS3.DeleteObject(ctx, key)
+}
+
+func TestFinalSegmentPostRenameDeleteFailureAndContiguity(t *testing.T) {
+	t.Run("final_segment_delete_failure_recovers_with_finalized_meta_and_without_meta", func(t *testing.T) {
+		srcDir := t.TempDir()
+		syncRoot := t.TempDir()
+		baseFake := newFakeRawS3()
+		fake := &deleteFailRawS3{fakeRawS3: baseFake}
+		tm := NewTransferManagerWithConcurrency(fake, 1024, 4, nil)
+
+		payload, totalSHA := deterministicBytes(2400, 55)
+		srcPath := filepath.Join(srcDir, "movie.bin")
+		if err := os.WriteFile(srcPath, payload, 0o600); err != nil {
+			t.Fatalf("write source: %v", err)
+		}
+
+		const (
+			logicalRel = "sub/movie.bin"
+			sessionID  = "sess-final-retry-1"
+			origMtime  = int64(1769333444)
+		)
+		seg1SHA, err := ComputeSectionSHA256(context.Background(), srcPath, 0, 1200, nil)
+		if err != nil {
+			t.Fatalf("seg1 sha: %v", err)
+		}
+		seg2SHA, err := ComputeSectionSHA256(context.Background(), srcPath, 1200, 1200, nil)
+		if err != nil {
+			t.Fatalf("seg2 sha: %v", err)
+		}
+		seg1Key := "sync-relay/files/" + FormatSegmentRelPath(logicalRel, 1, 2)
+		seg2Key := "sync-relay/files/" + FormatSegmentRelPath(logicalRel, 2, 2)
+
+		// Upload and download segment 1/2 normally.
+		if err := tm.UploadSection(context.Background(), srcPath, seg1Key, SegmentUploadSpec{
+			SessionID: sessionID, SegmentIndex: 1, SegmentTotal: 2,
+			Offset: 0, Length: 1200, SegmentSHA: seg1SHA,
+			TotalSize: 2400, TotalSHA: totalSHA, MtimeUnix: origMtime,
+		}, nil); err != nil {
+			t.Fatalf("upload seg1: %v", err)
+		}
+		seg1Meta, ok, err := tm.HeadObject(context.Background(), seg1Key)
+		if err != nil || !ok {
+			t.Fatalf("head seg1=(%v, %v)", ok, err)
+		}
+		if _, err := tm.DownloadObjectAndCleanup(context.Background(), seg1Meta, syncRoot, nil); err != nil {
+			t.Fatalf("download seg1: %v", err)
+		}
+
+		// Upload segment 2/2 and fail DeleteObject after os.Rename.
+		if err := tm.UploadSection(context.Background(), srcPath, seg2Key, SegmentUploadSpec{
+			SessionID: sessionID, SegmentIndex: 2, SegmentTotal: 2,
+			Offset: 1200, Length: 1200, SegmentSHA: seg2SHA,
+			TotalSize: 2400, TotalSHA: totalSHA, MtimeUnix: origMtime,
+		}, nil); err != nil {
+			t.Fatalf("upload seg2: %v", err)
+		}
+		seg2Meta, ok, err := tm.HeadObject(context.Background(), seg2Key)
+		if err != nil || !ok {
+			t.Fatalf("head seg2=(%v, %v)", ok, err)
+		}
+
+		fake.failDelete.Store(true)
+		if _, err := tm.DownloadObjectAndCleanup(context.Background(), seg2Meta, syncRoot, nil); err == nil {
+			t.Fatal("expected DeleteObject error on final segment 2/2")
+		}
+
+		dstPath := filepath.Join(syncRoot, "sub", "movie.bin")
+		partPath := dstPath + ".r2sync.part"
+		metaPath := dstPath + ".r2sync.part.meta"
+
+		if _, err := os.Stat(partPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected .r2sync.part renamed away, stat err=%v", err)
+		}
+		gotDst, err := os.ReadFile(dstPath)
+		if err != nil || !bytes.Equal(gotDst, payload) {
+			t.Fatalf("expected assembled dstPath intact (err=%v, len=%d)", err, len(gotDst))
+		}
+		pm, hasMeta := readPartMeta(metaPath)
+		if !hasMeta || !pm.Finalized || pm.CompletedBytes != 2400 {
+			t.Fatalf("expected finalized meta preserved while DeleteObject failed, got hasMeta=%v pm=%+v", hasMeta, pm)
+		}
+		if _, exists := baseFake.objects[seg2Key]; !exists {
+			t.Fatal("expected seg2 still on R2 after failed DeleteObject")
+		}
+
+		// Retry 1: with finalized meta present.
+		fake.failDelete.Store(false)
+		rangesBefore := len(baseFake.getRangeCalls)
+		res, err := tm.DownloadObjectAndCleanup(context.Background(), seg2Meta, syncRoot, nil)
+		if err != nil {
+			t.Fatalf("retry final segment with finalized meta failed: %v", err)
+		}
+		if !res.Finalized || res.DestPath != dstPath || res.FinalSize != 2400 || res.FinalSHA256 != totalSHA {
+			t.Fatalf("unexpected recovery DownloadResult: %+v", res)
+		}
+		if len(baseFake.getRangeCalls) != rangesBefore {
+			t.Fatalf("recovery must not re-download ranges; extra=%d", len(baseFake.getRangeCalls)-rangesBefore)
+		}
+		if _, exists := baseFake.objects[seg2Key]; exists {
+			t.Fatal("expected seg2 deleted from R2 on retry")
+		}
+		if _, err := os.Stat(metaPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected metaPath removed after DeleteObject succeeded, err=%v", err)
+		}
+
+		// Retry 2: simulate !hasMeta (meta also gone while seg2 stayed on R2 and dstPath exists).
+		baseFake.objects[seg2Key] = &fakeStoredObject{
+			data: append([]byte(nil), payload[1200:]...),
+			metadata: map[string]string{
+				"sha256":       seg2SHA,
+				"size":         "1200",
+				"mtime":        strconv.FormatInt(origMtime, 10),
+				"seg-id":       sessionID,
+				"seg-index":    "2",
+				"seg-total":    "2",
+				"seg-offset":   "1200",
+				"total-size":   "2400",
+				"total-sha256": totalSHA,
+			},
+		}
+		rangesBefore = len(baseFake.getRangeCalls)
+		res2, err := tm.DownloadObjectAndCleanup(context.Background(), seg2Meta, syncRoot, nil)
+		if err != nil {
+			t.Fatalf("retry final segment without meta failed: %v", err)
+		}
+		if !res2.Finalized || res2.FinalSize != 2400 || res2.FinalSHA256 != totalSHA {
+			t.Fatalf("unexpected no-meta recovery DownloadResult: %+v", res2)
+		}
+		if len(baseFake.getRangeCalls) != rangesBefore {
+			t.Fatalf("no-meta recovery must not re-download ranges; extra=%d", len(baseFake.getRangeCalls)-rangesBefore)
+		}
+		if _, exists := baseFake.objects[seg2Key]; exists {
+			t.Fatal("expected seg2 deleted from R2 after no-meta recovery")
+		}
+	})
+
+	t.Run("non_contiguous_segment_offset_and_bad_final_segment_bounds_rejected", func(t *testing.T) {
+		srcDir := t.TempDir()
+		syncRoot := t.TempDir()
+		fake := newFakeRawS3()
+		tm := NewTransferManagerWithConcurrency(fake, 1024, 4, nil)
+
+		payload, totalSHA := deterministicBytes(3200, 99)
+		srcPath := filepath.Join(srcDir, "contig.bin")
+		if err := os.WriteFile(srcPath, payload, 0o600); err != nil {
+			t.Fatalf("write source: %v", err)
+		}
+		const (
+			logicalRel = "contig.bin"
+			sessionID  = "sess-contig-1"
+			origMtime  = int64(1769444555)
+		)
+		seg1SHA, _ := ComputeSectionSHA256(context.Background(), srcPath, 0, 1200, nil)
+		seg1Key := "sync-relay/files/" + FormatSegmentRelPath(logicalRel, 1, 3)
+		if err := tm.UploadSection(context.Background(), srcPath, seg1Key, SegmentUploadSpec{
+			SessionID: sessionID, SegmentIndex: 1, SegmentTotal: 3,
+			Offset: 0, Length: 1200, SegmentSHA: seg1SHA,
+			TotalSize: 3200, TotalSHA: totalSHA, MtimeUnix: origMtime,
+		}, nil); err != nil {
+			t.Fatalf("upload seg1: %v", err)
+		}
+		seg1Meta, _, _ := tm.HeadObject(context.Background(), seg1Key)
+		if _, err := tm.DownloadObjectAndCleanup(context.Background(), seg1Meta, syncRoot, nil); err != nil {
+			t.Fatalf("download seg1: %v", err)
+		}
+
+		// Segment 2/3 with overlapping offset 1000 != CompletedBytes (1200) must be rejected.
+		badSeg2Key := "sync-relay/files/" + FormatSegmentRelPath(logicalRel, 2, 3)
+		badSeg2Data := payload[1000:2200]
+		badSeg2Sum := sha256.Sum256(badSeg2Data)
+		fake.objects[badSeg2Key] = &fakeStoredObject{
+			data: badSeg2Data,
+			metadata: map[string]string{
+				"sha256":       hex.EncodeToString(badSeg2Sum[:]),
+				"size":         "1200",
+				"mtime":        strconv.FormatInt(origMtime, 10),
+				"seg-id":       sessionID,
+				"seg-index":    "2",
+				"seg-total":    "3",
+				"seg-offset":   "1000",
+				"total-size":   "3200",
+				"total-sha256": totalSHA,
+			},
+		}
+		badSeg2Meta, _, _ := tm.HeadObject(context.Background(), badSeg2Key)
+		if _, err := tm.DownloadObjectAndCleanup(context.Background(), badSeg2Meta, syncRoot, nil); err == nil || !strings.Contains(err.Error(), "non-contiguous") {
+			t.Fatalf("expected non-contiguous segment error, got %v", err)
+		}
+
+		// Final segment 3/3 where offset+size != totalSize must be rejected.
+		badSeg3Key := "sync-relay/files/" + FormatSegmentRelPath(logicalRel, 3, 3)
+		badSeg3Data := payload[2400:3100]
+		badSeg3Sum := sha256.Sum256(badSeg3Data)
+		fake.objects[badSeg3Key] = &fakeStoredObject{
+			data: badSeg3Data,
+			metadata: map[string]string{
+				"sha256":       hex.EncodeToString(badSeg3Sum[:]),
+				"size":         "700",
+				"mtime":        strconv.FormatInt(origMtime, 10),
+				"seg-id":       sessionID,
+				"seg-index":    "3",
+				"seg-total":    "3",
+				"seg-offset":   "2400",
+				"total-size":   "3200",
+				"total-sha256": totalSHA,
+			},
+		}
+		badSeg3Meta, _, _ := tm.HeadObject(context.Background(), badSeg3Key)
+		if _, err := tm.DownloadObjectAndCleanup(context.Background(), badSeg3Meta, syncRoot, nil); err == nil || !strings.Contains(err.Error(), "!= totalSize") {
+			t.Fatalf("expected final segment bounds error, got %v", err)
+		}
+	})
 }

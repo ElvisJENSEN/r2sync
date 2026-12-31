@@ -510,12 +510,12 @@ export default function App() {
       <header className="shrink-0 border-b border-slate-200 bg-white px-3.5 pt-2.5 pb-2">
         <div className="flex items-center justify-between gap-2">
           {/* Role Segmented Toggle */}
-          <div className="inline-flex rounded-lg bg-slate-100 p-0.5 ring-1 ring-inset ring-slate-200/70">
+          <div className="inline-flex shrink-0 rounded-lg bg-slate-100 p-0.5 ring-1 ring-inset ring-slate-200/70">
             <button
               type="button"
               disabled={progress.active}
               onClick={() => void handleRoleSwitch('uploader')}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-all ${
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-all ${
                 config.role === 'uploader'
                   ? 'bg-white text-sky-700 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 disabled:opacity-50'
@@ -528,7 +528,7 @@ export default function App() {
               type="button"
               disabled={progress.active}
               onClick={() => void handleRoleSwitch('downloader')}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-all ${
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-all ${
                 config.role === 'downloader'
                   ? 'bg-white text-sky-700 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 disabled:opacity-50'
@@ -547,7 +547,7 @@ export default function App() {
                 onClick={() => setSettingsOpen(true)}
                 title={`更新状态：${updateStatus.message || headerUpdatePill.label}（点击查看）`}
                 aria-label={`更新状态：${headerUpdatePill.label}`}
-                className={`inline-flex max-w-[116px] items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors tabular-nums ${headerUpdatePill.className}`}
+                className={`inline-flex max-w-[96px] sm:max-w-[130px] items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors tabular-nums ${headerUpdatePill.className}`}
               >
                 {headerUpdatePill.spinning ? (
                   <Loader2 className="h-3 w-3 shrink-0 animate-spin" />

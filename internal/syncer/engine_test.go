@@ -1775,6 +1775,9 @@ func TestEngineOversizedFileMultiSegmentEndToEndRelay(t *testing.T) {
 		prog := uploader.CurrentProgress()
 		return ok && rec.Status == state.StatusSynced && !prog.Active && prog.Phase == PhaseCompleted
 	})
+	if rec, ok := upStore.GetFile(upDir, "big.bin"); !ok || rec.SegmentIndex != 0 || rec.SegmentTotal != 0 || rec.SegmentBaseSize != 0 || rec.SessionID != "" {
+		t.Fatalf("expected cleared segment fields on StatusSynced, got ok=%v rec=%+v", ok, rec)
+	}
 
 	// Verify peak R2 storage never exceeded 1 segment (2500 B + small ledger JSON).
 	peakRelay, peakAll := fakeS3.peakStoredBytes()
@@ -2025,9 +2028,116 @@ func TestEngineMultiSegmentResumeAndSourceModifiedGuard(t *testing.T) {
 		if got := fakeS3.uploadCountForKey(seg2Key); got != 0 {
 			t.Fatalf("expected 0 uploads for segment 2/3 after source modification, got %d", got)
 		}
-		if rec, ok := upStore.GetFile(upDir, "mutating.bin"); !ok || rec.Status == state.StatusSynced {
-			t.Fatalf("mutating.bin must not be marked synced after mid-relay modification, got ok=%v rec=%+v", ok, rec)
+		rec, ok := upStore.GetFile(upDir, "mutating.bin")
+		if !ok || rec.Status != state.StatusFailed {
+			t.Fatalf("expected mutating.bin transitioned to StatusFailed after mid-relay modification, got ok=%v rec=%+v", ok, rec)
 		}
+		if rec.RemoteKey != "" || rec.SegmentIndex != 0 || rec.SegmentTotal != 0 || rec.SegmentBaseSize != 0 || rec.SessionID != "" {
+			t.Fatalf("expected segment metadata cleared on StatusFailed, got %+v", rec)
+		}
+
+		// ListWaitingRemote must not include it, ScanLocalFiles must treat it as selectable pending,
+		// watcher must NOT auto-loop re-upload, and manual EnqueueUploads must succeed from segment 1.
+		if waiting := upStore.ListWaitingRemote(upDir); len(waiting) != 0 {
+			t.Fatalf("expected 0 waiting_remote records after StatusFailed, got %+v", waiting)
+		}
+		items, err := uploader.ScanLocalFiles()
+		if err != nil {
+			t.Fatalf("ScanLocalFiles: %v", err)
+		}
+		if len(items) != 1 || items[0].RelPath != "mutating.bin" || items[0].Status != FileStatusPending {
+			t.Fatalf("expected mutating.bin shown as selectable pending, got %+v", items)
+		}
+
+		uploader.onWatcherSettled([]string{"mutating.bin"})
+		time.Sleep(50 * time.Millisecond)
+		if got := fakeS3.uploadCountForKey(seg1Key); got != 1 {
+			t.Fatalf("watcher must not auto-upload StatusFailed file, seg1 uploads=%d", got)
+		}
+
+		// Mutated file is 6010 B -> still 3 segments at SegmentSize=2500.
+		if err := uploader.EnqueueUploads([]string{"mutating.bin"}); err != nil {
+			t.Fatalf("manual EnqueueUploads after StatusFailed failed: %v", err)
+		}
+		waitForCondition(t, 3*time.Second, "manual re-enqueue uploaded fresh segment 1/3", func() bool {
+			return fakeS3.uploadCountForKey(seg1Key) == 2 && fakeS3.hasObject(seg1Key)
+		})
 	})
+}
+
+func TestDownloaderIntermediateSegmentProgressReportsPartialBytes(t *testing.T) {
+	baseDir := t.TempDir()
+	downDir := filepath.Join(baseDir, "down")
+	if err := os.MkdirAll(downDir, 0o755); err != nil {
+		t.Fatalf("mkdir downDir: %v", err)
+	}
+	downStore, err := state.NewStore(filepath.Join(baseDir, "down-state.json"))
+	if err != nil {
+		t.Fatalf("new downStore: %v", err)
+	}
+
+	fullPayload := makePatternBytes(6000)
+	fullSum := sha256.Sum256(fullPayload)
+	seg1 := fullPayload[:2500]
+	seg1Sum := sha256.Sum256(seg1)
+	seg1Key := "sync-relay/files/" + r2.FormatSegmentRelPath("partial.bin", 1, 3)
+
+	fakeS3 := newTestFakeS3()
+	_ = fakeS3.PutSingle(context.Background(), seg1Key, bytes.NewReader(seg1), int64(len(seg1)), map[string]string{
+		"sha256":       hex.EncodeToString(seg1Sum[:]),
+		"size":         "2500",
+		"mtime":        strconv.FormatInt(time.Now().Unix(), 10),
+		"seg-id":       "sess-partial-1",
+		"seg-index":    "1",
+		"seg-total":    "3",
+		"seg-offset":   "0",
+		"total-size":   "6000",
+		"total-sha256": hex.EncodeToString(fullSum[:]),
+	})
+
+	opts := fastTestOptions()
+	opts.PartSize = 1024
+	opts.SegmentSize = 2500
+
+	var (
+		mu       sync.Mutex
+		lastProg TaskProgress
+	)
+	downloader := NewEngineWithOptions(
+		filepath.Join(baseDir, "down-cfg.json"),
+		makeTestConfig(config.RoleDownloader, downDir, false, false),
+		downStore,
+		func(config.Config) (r2.RawS3API, error) { return fakeS3, nil },
+		nil,
+		EngineCallbacks{
+			OnProgress: func(p TaskProgress) {
+				mu.Lock()
+				lastProg = p
+				mu.Unlock()
+			},
+		},
+		opts,
+	)
+	defer func() { _ = downloader.Close() }()
+
+	if err := downloader.TriggerDownloadCheck(context.Background()); err != nil {
+		t.Fatalf("TriggerDownloadCheck: %v", err)
+	}
+
+	mu.Lock()
+	got := lastProg
+	mu.Unlock()
+	if got.Active || got.Phase != PhaseCompleted {
+		t.Fatalf("expected completed non-active progress, got %+v", got)
+	}
+	if got.BytesDone != 2500 || got.BytesTotal != 6000 {
+		t.Fatalf("expected partial progress 2500/6000, got %d/%d", got.BytesDone, got.BytesTotal)
+	}
+	if got.SegmentIndex != 1 || got.SegmentTotal != 3 {
+		t.Fatalf("expected SegmentIndex=1 SegmentTotal=3, got %d/%d", got.SegmentIndex, got.SegmentTotal)
+	}
+	if !strings.Contains(got.Message, "分段 1/3") || !strings.Contains(got.Message, "等待后续分段上传") {
+		t.Fatalf("unexpected intermediate segment completion message: %q", got.Message)
+	}
 }
 
