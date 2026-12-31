@@ -2,9 +2,11 @@ package r2
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -85,6 +87,10 @@ func newS3ClientWithEndpoint(cfg config.Config, baseEndpoint string, httpClient 
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 		if httpClient != nil {
 			o.HTTPClient = httpClient
+		} else {
+			o.HTTPClient = &http.Client{
+				Transport: newR2HTTPTransport(norm.UploadConcurrency),
+			}
 		}
 	})
 
@@ -94,6 +100,38 @@ func newS3ClientWithEndpoint(cfg config.Config, baseEndpoint string, httpClient 
 		prefix:      norm.Prefix,
 		filesPrefix: norm.Prefix + "files/",
 	}, nil
+}
+
+func newR2HTTPTransport(concurrency int) *http.Transport {
+	pool := normalizeUploadConcurrency(concurrency) * 2
+	if pool < 16 {
+		pool = 16
+	}
+
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+
+	// Disable HTTP/2 single-connection multiplexing so concurrent UploadPart calls
+	// spread across independent HTTP/1.1 TCP connections.
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	tr.MaxIdleConns = pool * 2
+	tr.MaxIdleConnsPerHost = pool
+	tr.MaxConnsPerHost = pool
+	return tr
 }
 
 // PutSingle uploads a single object using StorageClass STANDARD.
@@ -291,7 +329,7 @@ func (c *S3Client) HeadObject(ctx context.Context, key string) (ObjectMeta, bool
 		}
 	}
 
-	return ObjectMeta{
+	meta := ObjectMeta{
 		Key:          key,
 		RelPath:      c.deriveRelPath(key, ""),
 		Size:         size,
@@ -299,7 +337,9 @@ func (c *S3Client) HeadObject(ctx context.Context, key string) (ObjectMeta, bool
 		OrigMtime:    origMtime,
 		LastModified: aws.ToTime(out.LastModified),
 		ETag:         strings.Trim(aws.ToString(out.ETag), "\""),
-	}, true, nil
+	}
+	populateSegmentMeta(&meta, out.Metadata)
+	return meta, true, nil
 }
 
 // ListObjects paginates ListObjectsV2 under prefix and returns all objects plus page count consumed.
@@ -327,13 +367,15 @@ func (c *S3Client) ListObjects(ctx context.Context, prefix string) ([]ObjectMeta
 
 		for _, obj := range out.Contents {
 			k := aws.ToString(obj.Key)
-			objects = append(objects, ObjectMeta{
+			meta := ObjectMeta{
 				Key:          k,
 				RelPath:      c.deriveRelPath(k, prefix),
 				Size:         aws.ToInt64(obj.Size),
 				LastModified: aws.ToTime(obj.LastModified),
 				ETag:         strings.Trim(aws.ToString(obj.ETag), "\""),
-			})
+			}
+			populateSegmentMeta(&meta, nil)
+			objects = append(objects, meta)
 		}
 
 		if !aws.ToBool(out.IsTruncated) {
@@ -368,6 +410,43 @@ func (c *S3Client) deriveRelPath(key, listPrefix string) string {
 		return strings.TrimPrefix(key, c.prefix)
 	}
 	return key
+}
+
+func populateSegmentMeta(meta *ObjectMeta, rawMeta map[string]string) {
+	if logicalRel, segIdx, segTot, ok := ParseSegmentRelPath(meta.RelPath); ok {
+		meta.RelPath = logicalRel
+		meta.SegmentIndex = segIdx
+		meta.SegmentTotal = segTot
+	}
+	if len(rawMeta) == 0 {
+		return
+	}
+	if v := strings.TrimSpace(lookupMetaValue(rawMeta, "seg-id")); v != "" {
+		meta.SegmentID = v
+	}
+	if rawIdx := strings.TrimSpace(lookupMetaValue(rawMeta, "seg-index")); rawIdx != "" {
+		if parsed, err := strconv.Atoi(rawIdx); err == nil && parsed > 0 {
+			meta.SegmentIndex = parsed
+		}
+	}
+	if rawTot := strings.TrimSpace(lookupMetaValue(rawMeta, "seg-total")); rawTot != "" {
+		if parsed, err := strconv.Atoi(rawTot); err == nil && parsed > 0 {
+			meta.SegmentTotal = parsed
+		}
+	}
+	if rawOffset := strings.TrimSpace(lookupMetaValue(rawMeta, "seg-offset")); rawOffset != "" {
+		if parsed, err := strconv.ParseInt(rawOffset, 10, 64); err == nil && parsed >= 0 {
+			meta.SegmentOffset = parsed
+		}
+	}
+	if rawTotalSize := strings.TrimSpace(lookupMetaValue(rawMeta, "total-size")); rawTotalSize != "" {
+		if parsed, err := strconv.ParseInt(rawTotalSize, 10, 64); err == nil && parsed >= 0 {
+			meta.TotalSize = parsed
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(lookupMetaValue(rawMeta, "total-sha256"))); v != "" {
+		meta.TotalSHA256 = v
+	}
 }
 
 func lookupMetaValue(meta map[string]string, key string) string {

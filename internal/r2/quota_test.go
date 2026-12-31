@@ -793,3 +793,49 @@ func TestPreFlightDownloadHeadPollAndJSONSerialization(t *testing.T) {
 		}
 	})
 }
+
+func TestPreFlightUploadSegmentsBlocksWhenRemainingTotalOpsExceed95Percent(t *testing.T) {
+	fake := newFakeRawS3()
+	// Put a segmented object in the bucket to also confirm inspectQuota normalizes RelPath/SegmentIndex/SegmentTotal.
+	fake.objects["sync-relay/files/big.mkv.r2seg.000001_of_000003"] = &fakeStoredObject{
+		data: make([]byte, 100),
+	}
+
+	store := newTestStore(t)
+	tm := NewTransferManager(fake, PartSizeBytes, nil)
+	analytics := &staticAnalytics{
+		result: AccountAnalytics{
+			ClassAOps:         SafeClassALimitOps - 200, // 949,800: seg 1 alone (~126 A) fits, but 3 segments (~322 A) exceed!
+			ClassBOps:         100,
+			AnalyticsVerified: true,
+		},
+	}
+
+	guard := NewQuotaGuard(fake, tm, analytics, store, PartSizeBytes)
+	segSizes := []int64{8_000_000_000, 8_000_000_000, 4_000_000_000}
+	snap, err := guard.PreFlightUploadSegments(context.Background(), sampleQuotaConfig("cf-token"), segSizes[0], segSizes)
+	if err == nil {
+		t.Fatal("expected *QuotaExceededError when remaining 3 segments exceed 95% Class A limit")
+	}
+
+	var qErr *QuotaExceededError
+	if !errors.As(err, &qErr) {
+		t.Fatalf("expected *QuotaExceededError, got %T: %v", err, err)
+	}
+	if qErr.EstStorageDelta != 8_000_000_000 {
+		t.Fatalf("EstStorageDelta=%d, want 8000000000 (current segment only)", qErr.EstStorageDelta)
+	}
+	// Storage (100 + 8 GB <= 9.50 GB) must pass; only Class A should trigger the rejection.
+	if strings.Contains(qErr.Error(), "标准存储空间") {
+		t.Fatalf("storage should pass for 8.00 GB segment, got error: %v", qErr)
+	}
+	if qErr.EstClassADelta <= 200 {
+		t.Fatalf("EstClassADelta=%d, want > 200 (sum of all 3 remaining segments)", qErr.EstClassADelta)
+	}
+	if len(snap.RelayPendingObjects) != 1 ||
+		snap.RelayPendingObjects[0].RelPath != "big.mkv" ||
+		snap.RelayPendingObjects[0].SegmentIndex != 1 ||
+		snap.RelayPendingObjects[0].SegmentTotal != 3 {
+		t.Fatalf("expected normalized pending segment metadata in snapshot, got %+v", snap.RelayPendingObjects)
+	}
+}

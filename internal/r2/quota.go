@@ -270,7 +270,13 @@ func (g *QuotaGuard) inspectQuota(
 			rel := strings.TrimPrefix(obj.Key, filesPrefix)
 			if rel != "" && !strings.HasSuffix(rel, "/") {
 				item := obj
-				item.RelPath = rel
+				if logicalRel, segIdx, segTot, ok := ParseSegmentRelPath(rel); ok {
+					item.RelPath = logicalRel
+					item.SegmentIndex = segIdx
+					item.SegmentTotal = segTot
+				} else {
+					item.RelPath = rel
+				}
 				relayPending = append(relayPending, item)
 			}
 		}
@@ -315,8 +321,28 @@ func (g *QuotaGuard) PreFlightUpload(
 	cfg config.Config,
 	fileSize int64,
 ) (QuotaSnapshot, error) {
-	if fileSize < 0 {
-		return QuotaSnapshot{}, fmt.Errorf("invalid negative file size %d", fileSize)
+	return g.PreFlightUploadSegments(ctx, cfg, fileSize, []int64{fileSize})
+}
+
+// PreFlightUploadSegments validates that currentSegSize fits under the 9.50 GB storage ceiling
+// while summing Class A and Class B operation deltas across all remaining segments (including
+// per-segment pre-flight checks for subsequent segments) against the 95% monthly caps.
+func (g *QuotaGuard) PreFlightUploadSegments(
+	ctx context.Context,
+	cfg config.Config,
+	currentSegSize int64,
+	remainingSegSizes []int64,
+) (QuotaSnapshot, error) {
+	if currentSegSize < 0 {
+		return QuotaSnapshot{}, fmt.Errorf("invalid negative file size %d", currentSegSize)
+	}
+	if len(remainingSegSizes) == 0 {
+		remainingSegSizes = []int64{currentSegSize}
+	}
+	for _, segSize := range remainingSegSizes {
+		if segSize < 0 {
+			return QuotaSnapshot{}, fmt.Errorf("invalid negative segment size %d", segSize)
+		}
 	}
 
 	snap, err := g.InspectQuota(ctx, cfg, true)
@@ -324,20 +350,31 @@ func (g *QuotaGuard) PreFlightUpload(
 		return QuotaSnapshot{}, err
 	}
 
-	estS := fileSize
-	var uploadA int64
-	if fileSize <= g.partSize {
-		uploadA = 1
-	} else {
-		uploadA = 2 + ceilDiv(fileSize, g.partSize)
-	}
-	estA := uploadA + uploadReservedDownstreamA
+	norm := cfg.Normalized()
+	estS := currentSegSize
+	var estA, estB int64
+	for idx, segSize := range remainingSegSizes {
+		effPart := EffectiveUploadPartSize(segSize, g.partSize, norm.UploadConcurrency)
+		var uploadA int64
+		if segSize <= effPart {
+			uploadA = 1
+		} else {
+			uploadA = 2 + ceilDiv(segSize, effPart)
+		}
+		estA += uploadA + uploadReservedDownstreamA
 
-	downloadChunks := int64(1)
-	if fileSize > 0 {
-		downloadChunks = ceilDiv(fileSize, g.partSize)
+		downloadChunks := int64(1)
+		if segSize > 0 {
+			downloadChunks = ceilDiv(segSize, g.partSize)
+		}
+		estB += downloadChunks + uploadReservedHeadPollsB + uploadReservedDownstreamB
+
+		// Each subsequent segment runs its own pre-flight check (ListMultipart + ListObjects + ReadRemoteLedger).
+		if idx > 0 {
+			estA += 2
+			estB += 1
+		}
 	}
-	estB := downloadChunks + uploadReservedHeadPollsB + uploadReservedDownstreamB
 
 	var reasons []string
 	if snap.UsedStorageBytes+estS > SafeStorageLimitBytes {

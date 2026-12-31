@@ -325,14 +325,39 @@ func (f *fakeRawS3) HeadObject(ctx context.Context, key string) (ObjectMeta, boo
 		return ObjectMeta{}, false, nil
 	}
 	mtime, _ := strconv.ParseInt(obj.metadata["mtime"], 10, 64)
-	return ObjectMeta{
+	meta := ObjectMeta{
 		Key:          key,
+		RelPath:      strings.TrimPrefix(key, "sync-relay/files/"),
 		Size:         int64(len(obj.data)),
-		SHA256:       obj.metadata["sha256"],
+		SHA256:       strings.ToLower(strings.TrimSpace(obj.metadata["sha256"])),
 		OrigMtime:    mtime,
 		LastModified: obj.lastModified,
 		ETag:         obj.etag,
-	}, true, nil
+	}
+	if logicalRel, segIdx, segTot, ok := ParseSegmentRelPath(meta.RelPath); ok {
+		meta.RelPath = logicalRel
+		meta.SegmentIndex = segIdx
+		meta.SegmentTotal = segTot
+	}
+	if v := strings.TrimSpace(obj.metadata["seg-id"]); v != "" {
+		meta.SegmentID = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(obj.metadata["seg-index"])); err == nil && v > 0 {
+		meta.SegmentIndex = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(obj.metadata["seg-total"])); err == nil && v > 0 {
+		meta.SegmentTotal = v
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(obj.metadata["seg-offset"]), 10, 64); err == nil && v >= 0 {
+		meta.SegmentOffset = v
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(obj.metadata["total-size"]), 10, 64); err == nil && v >= 0 {
+		meta.TotalSize = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(obj.metadata["total-sha256"])); v != "" {
+		meta.TotalSHA256 = v
+	}
+	return meta, true, nil
 }
 
 func (f *fakeRawS3) ListObjects(ctx context.Context, prefix string) ([]ObjectMeta, int64, error) {
@@ -352,16 +377,24 @@ func (f *fakeRawS3) ListObjects(ctx context.Context, prefix string) ([]ObjectMet
 	for _, k := range keys {
 		obj := f.objects[k]
 		rel := k
-		if prefix != "" {
+		if strings.HasPrefix(k, "sync-relay/files/") {
+			rel = strings.TrimPrefix(k, "sync-relay/files/")
+		} else if prefix != "" {
 			rel = strings.TrimPrefix(k, prefix)
 		}
-		out = append(out, ObjectMeta{
+		meta := ObjectMeta{
 			Key:          k,
 			RelPath:      rel,
 			Size:         int64(len(obj.data)),
 			LastModified: obj.lastModified,
 			ETag:         obj.etag,
-		})
+		}
+		if logicalRel, segIdx, segTot, ok := ParseSegmentRelPath(meta.RelPath); ok {
+			meta.RelPath = logicalRel
+			meta.SegmentIndex = segIdx
+			meta.SegmentTotal = segTot
+		}
+		out = append(out, meta)
 	}
 	return out, f.listObjectsPages, nil
 }
@@ -1596,4 +1629,379 @@ func TestDownloadChunkRetryMidStreamRollbackAndHeadHydration(t *testing.T) {
 			t.Fatalf("expected immediate abort on ctx.Err() without retries, chunk2Calls=%d", chunk2Calls.Load())
 		}
 	})
+}
+
+func TestNewR2HTTPTransportDisablesHTTP2AndScalesPool(t *testing.T) {
+	tr := newR2HTTPTransport(12)
+	if tr == nil {
+		t.Fatal("newR2HTTPTransport(12) returned nil")
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 must be false to enable independent TCP connections")
+	}
+	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+		t.Fatalf("TLSNextProto must be non-nil empty map to disable HTTP/2 ALPN, got %#v", tr.TLSNextProto)
+	}
+	if tr.MaxConnsPerHost < 24 {
+		t.Fatalf("MaxConnsPerHost=%d, want >= 24", tr.MaxConnsPerHost)
+	}
+	if tr.MaxIdleConnsPerHost < 24 {
+		t.Fatalf("MaxIdleConnsPerHost=%d, want >= 24", tr.MaxIdleConnsPerHost)
+	}
+	if tr.MaxIdleConns < tr.MaxIdleConnsPerHost {
+		t.Fatalf("MaxIdleConns=%d must be >= MaxIdleConnsPerHost=%d", tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
+}
+
+func TestEffectiveUploadPartSize(t *testing.T) {
+	// Custom test part size stays untouched.
+	if got := EffectiveUploadPartSize(16*1024, 1024, 8); got != 1024 {
+		t.Fatalf("custom basePartSize=1024 got %d, want 1024", got)
+	}
+	// Non-positive basePartSize normalizes to PartSizeBytes.
+	if got := EffectiveUploadPartSize(10_000_000, 0, 8); got != PartSizeBytes {
+		t.Fatalf("basePartSize=0 small payload got %d, want %d", got, PartSizeBytes)
+	}
+
+	// At PartSizeBytes (64 MiB):
+	if got := EffectiveUploadPartSize(500_000_000, PartSizeBytes, 16); got < 30*1024*1024 || got > 32*1024*1024 {
+		t.Fatalf("500MB with 16 workers got %d, want in [30 MiB, 32 MiB]", got)
+	} else {
+		parts := (500_000_000 + got - 1) / got
+		if parts != 16 {
+			t.Fatalf("500MB with partSize=%d produces %d parts, want 16", got, parts)
+		}
+	}
+	if got := EffectiveUploadPartSize(8_000_000_000, PartSizeBytes, 16); got != PartSizeBytes {
+		t.Fatalf("8GB with 16 workers got %d, want %d", got, PartSizeBytes)
+	}
+	if got := EffectiveUploadPartSize(10_000_000, PartSizeBytes, 16); got != PartSizeBytes {
+		t.Fatalf("10MB (<16MiB) got %d, want %d", got, PartSizeBytes)
+	}
+	if got := EffectiveUploadPartSize(500_000_000, PartSizeBytes, 1); got != PartSizeBytes {
+		t.Fatalf("concurrency=1 got %d, want %d", got, PartSizeBytes)
+	}
+	// Floor clamp at MinAdaptivePartSizeBytes (16 MiB).
+	if got := EffectiveUploadPartSize(100_000_000, PartSizeBytes, 16); got != MinAdaptivePartSizeBytes {
+		t.Fatalf("100MB with 16 workers got %d, want %d", got, MinAdaptivePartSizeBytes)
+	}
+}
+
+func TestUploadConcurrencyScaling(t *testing.T) {
+	dir := t.TempDir()
+	const partSize = 1024
+	const totalSize = 16 * partSize
+	data, shaHex := deterministicBytes(totalSize, 13)
+	localPath := filepath.Join(dir, "concurrent.bin")
+	if err := os.WriteFile(localPath, data, 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	fake := newFakeRawS3()
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		arrived     atomic.Int32
+	)
+	allEight := make(chan struct{})
+	var closeOnce sync.Once
+
+	fake.uploadPartHook = func(key, uploadID string, partNumber int32, attempt int) error {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if arrived.Add(1) == 8 {
+			closeOnce.Do(func() { close(allEight) })
+		}
+		select {
+		case <-allEight:
+		case <-time.After(2 * time.Second):
+			return errors.New("timed out waiting for 8 concurrent UploadPart calls")
+		}
+		return nil
+	}
+
+	tm := NewTransferManagerWithConcurrency(fake, partSize, 8, nil)
+	if tm.Concurrency() != 8 {
+		t.Fatalf("tm.Concurrency()=%d, want 8", tm.Concurrency())
+	}
+
+	if err := tm.UploadFile(context.Background(), localPath, "sync-relay/files/concurrent.bin", shaHex, 1769000000, nil); err != nil {
+		t.Fatalf("UploadFile failed: %v", err)
+	}
+	if maxInFlight.Load() != 8 {
+		t.Fatalf("max concurrent UploadPart calls=%d, want 8", maxInFlight.Load())
+	}
+}
+
+func TestFormatAndParseSegmentRelPath(t *testing.T) {
+	rel := "movies/demo.mkv"
+	formatted := FormatSegmentRelPath(rel, 2, 5)
+	want := "movies/demo.mkv.r2seg.000002_of_000005"
+	if formatted != want {
+		t.Fatalf("FormatSegmentRelPath=%q, want %q", formatted, want)
+	}
+	logical, idx, total, ok := ParseSegmentRelPath(formatted)
+	if !ok || logical != rel || idx != 2 || total != 5 {
+		t.Fatalf("ParseSegmentRelPath(%q)=(%q, %d, %d, %v), want (%q, 2, 5, true)", formatted, logical, idx, total, ok, rel)
+	}
+	for _, nonSeg := range []string{
+		"movies/demo.mkv",
+		"movies/demo.mkv.r2seg.000000_of_000003",
+		"movies/demo.mkv.r2seg.000004_of_000003",
+		".r2seg.000001_of_000003",
+		"movies/demo.mkv.r2seg.1_of_3",
+		"movies/demo.mkv.r2seg.abcdef_of_000003",
+	} {
+		if _, _, _, ok := ParseSegmentRelPath(nonSeg); ok {
+			t.Fatalf("expected ParseSegmentRelPath(%q) ok=false", nonSeg)
+		}
+	}
+}
+
+func TestSegmentedUploadAndDirectToPartAssembly(t *testing.T) {
+	srcDir := t.TempDir()
+	syncRoot := t.TempDir()
+	fake := newFakeRawS3()
+	tm := NewTransferManagerWithConcurrency(fake, 1024, 4, nil)
+
+	payload, totalSHA := deterministicBytes(3200, 61)
+	srcPath := filepath.Join(srcDir, "huge.bin")
+	if err := os.WriteFile(srcPath, payload, 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	const origMtime int64 = 1769123456
+	const logicalRel = "archive/huge.bin"
+	const sessionID = "sess-3200-abc"
+	segments := []struct {
+		index  int
+		offset int64
+		length int64
+	}{
+		{index: 1, offset: 0, length: 1200},
+		{index: 2, offset: 1200, length: 1200},
+		{index: 3, offset: 2400, length: 800},
+	}
+
+	dstPath := filepath.Join(syncRoot, "archive", "huge.bin")
+	partPath := dstPath + ".r2sync.part"
+	metaPath := dstPath + ".r2sync.part.meta"
+
+	for _, seg := range segments {
+		segSHA, err := ComputeSectionSHA256(context.Background(), srcPath, seg.offset, seg.length, nil)
+		if err != nil {
+			t.Fatalf("ComputeSectionSHA256(seg %d): %v", seg.index, err)
+		}
+		segRel := FormatSegmentRelPath(logicalRel, seg.index, len(segments))
+		segKey := "sync-relay/files/" + segRel
+
+		if err := tm.UploadSection(context.Background(), srcPath, segKey, SegmentUploadSpec{
+			SessionID:    sessionID,
+			SegmentIndex: seg.index,
+			SegmentTotal: len(segments),
+			Offset:       seg.offset,
+			Length:       seg.length,
+			SegmentSHA:   segSHA,
+			TotalSize:    int64(len(payload)),
+			TotalSHA:     totalSHA,
+			MtimeUnix:    origMtime,
+		}, nil); err != nil {
+			t.Fatalf("UploadSection(seg %d): %v", seg.index, err)
+		}
+
+		// Ensure no local slice temporary files were created in srcDir.
+		entries, err := os.ReadDir(srcDir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "huge.bin" {
+			t.Fatalf("expected zero local slice files in srcDir, got %+v (err=%v)", entries, err)
+		}
+
+		// Verify R2 holds only this one segment.
+		if len(fake.objects) != 1 {
+			t.Fatalf("expected exactly 1 object in R2 during seg %d relay, got %d", seg.index, len(fake.objects))
+		}
+
+		listed, _, err := tm.ListObjects(context.Background(), "sync-relay/files/")
+		if err != nil || len(listed) != 1 {
+			t.Fatalf("ListObjects(seg %d)=(%+v, err=%v)", seg.index, listed, err)
+		}
+		if listed[0].RelPath != logicalRel || listed[0].SegmentIndex != seg.index || listed[0].SegmentTotal != len(segments) {
+			t.Fatalf("unexpected listed segment meta: %+v", listed[0])
+		}
+
+		res, err := tm.DownloadObjectAndCleanup(context.Background(), listed[0], syncRoot, nil)
+		if err != nil {
+			t.Fatalf("DownloadObjectAndCleanup(seg %d): %v", seg.index, err)
+		}
+		if !res.Segmented || res.LogicalRelPath != logicalRel || res.SegmentIndex != seg.index || res.SegmentTotal != len(segments) {
+			t.Fatalf("unexpected DownloadResult for seg %d: %+v", seg.index, res)
+		}
+		if len(fake.objects) != 0 {
+			t.Fatalf("expected R2 segment %d deleted after download, remaining=%d", seg.index, len(fake.objects))
+		}
+
+		if seg.index < len(segments) {
+			if res.Finalized {
+				t.Fatalf("seg %d must not finalize destination file yet", seg.index)
+			}
+			if _, err := os.Stat(dstPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("final dstPath must not exist after seg %d, err=%v", seg.index, err)
+			}
+			partInfo, err := os.Stat(partPath)
+			wantPartSize := seg.offset + seg.length
+			if err != nil || partInfo.Size() != wantPartSize {
+				t.Fatalf("after seg %d, .r2sync.part size=%v (err=%v), want %d", seg.index, partInfo, err, wantPartSize)
+			}
+		} else {
+			if !res.Finalized || res.DestPath != dstPath || res.FinalSize != int64(len(payload)) || res.FinalSHA256 != totalSHA {
+				t.Fatalf("final DownloadResult mismatch: %+v", res)
+			}
+			gotBytes, err := os.ReadFile(dstPath)
+			if err != nil || !bytes.Equal(gotBytes, payload) {
+				t.Fatalf("assembled file mismatch (len=%d, err=%v)", len(gotBytes), err)
+			}
+			st, err := os.Stat(dstPath)
+			if err != nil || st.ModTime().Unix() != origMtime {
+				t.Fatalf("expected assembled mtime=%d, got %v (err=%v)", origMtime, st, err)
+			}
+			if _, err := os.Stat(partPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf(".r2sync.part must be removed after finalization, err=%v", err)
+			}
+			if _, err := os.Stat(metaPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf(".r2sync.part.meta must be removed after finalization, err=%v", err)
+			}
+		}
+	}
+}
+
+func TestDownloadSegmentRollbackAndIdempotentCleanup(t *testing.T) {
+	srcDir := t.TempDir()
+	syncRoot := t.TempDir()
+	fake := newFakeRawS3()
+	tm := NewTransferManagerWithConcurrency(fake, 1024, 4, nil)
+
+	payload, totalSHA := deterministicBytes(3200, 88)
+	srcPath := filepath.Join(srcDir, "video.bin")
+	if err := os.WriteFile(srcPath, payload, 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	const (
+		logicalRel = "video.bin"
+		sessionID  = "sess-rollback-1"
+		origMtime  = int64(1769222333)
+	)
+	seg1SHA, err := ComputeSectionSHA256(context.Background(), srcPath, 0, 1200, nil)
+	if err != nil {
+		t.Fatalf("ComputeSectionSHA256 seg1: %v", err)
+	}
+	seg2SHA, err := ComputeSectionSHA256(context.Background(), srcPath, 1200, 1200, nil)
+	if err != nil {
+		t.Fatalf("ComputeSectionSHA256 seg2: %v", err)
+	}
+
+	seg1Key := "sync-relay/files/" + FormatSegmentRelPath(logicalRel, 1, 3)
+	seg2Key := "sync-relay/files/" + FormatSegmentRelPath(logicalRel, 2, 3)
+
+	// Upload and download segment 1 normally.
+	if err := tm.UploadSection(context.Background(), srcPath, seg1Key, SegmentUploadSpec{
+		SessionID:    sessionID,
+		SegmentIndex: 1,
+		SegmentTotal: 3,
+		Offset:       0,
+		Length:       1200,
+		SegmentSHA:   seg1SHA,
+		TotalSize:    3200,
+		TotalSHA:     totalSHA,
+		MtimeUnix:    origMtime,
+	}, nil); err != nil {
+		t.Fatalf("UploadSection seg1: %v", err)
+	}
+	seg1Meta, ok, err := tm.HeadObject(context.Background(), seg1Key)
+	if err != nil || !ok {
+		t.Fatalf("HeadObject seg1=(%v, %v)", ok, err)
+	}
+	if _, err := tm.DownloadObjectAndCleanup(context.Background(), seg1Meta, syncRoot, nil); err != nil {
+		t.Fatalf("DownloadObjectAndCleanup seg1: %v", err)
+	}
+
+	// Simulate crash right before DeleteObject on segment 1: put segment 1 back on R2
+	// while .r2sync.part (1200 B valid) and .meta (CompletedSegments: 1) remain on disk.
+	fake.objects[seg1Key] = &fakeStoredObject{
+		data: append([]byte(nil), payload[:1200]...),
+		metadata: map[string]string{
+			"sha256":       seg1SHA,
+			"size":         "1200",
+			"mtime":        strconv.FormatInt(origMtime, 10),
+			"seg-id":       sessionID,
+			"seg-index":    "1",
+			"seg-total":    "3",
+			"seg-offset":   "0",
+			"total-size":   "3200",
+			"total-sha256": totalSHA,
+		},
+	}
+	beforeRanges := len(fake.getRangeCalls)
+	beforeDeletes := fake.deleteObjectCalls
+	res, err := tm.DownloadObjectAndCleanup(context.Background(), seg1Meta, syncRoot, nil)
+	if err != nil {
+		t.Fatalf("idempotent cleanup of seg1 failed: %v", err)
+	}
+	if res.Finalized {
+		t.Fatal("seg1 idempotent cleanup must not finalize")
+	}
+	if len(fake.getRangeCalls) != beforeRanges {
+		t.Fatalf("idempotent cleanup must verify local .r2sync.part without re-downloading ranges; extra calls=%d", len(fake.getRangeCalls)-beforeRanges)
+	}
+	if fake.deleteObjectCalls != beforeDeletes+1 {
+		t.Fatalf("expected DeleteObject called for seg1 idempotent cleanup")
+	}
+	if _, stillOnR2 := fake.objects[seg1Key]; stillOnR2 {
+		t.Fatal("seg1 must be removed from R2 after idempotent cleanup")
+	}
+
+	// Upload segment 2, then corrupt its bytes on R2.
+	if err := tm.UploadSection(context.Background(), srcPath, seg2Key, SegmentUploadSpec{
+		SessionID:    sessionID,
+		SegmentIndex: 2,
+		SegmentTotal: 3,
+		Offset:       1200,
+		Length:       1200,
+		SegmentSHA:   seg2SHA,
+		TotalSize:    3200,
+		TotalSHA:     totalSHA,
+		MtimeUnix:    origMtime,
+	}, nil); err != nil {
+		t.Fatalf("UploadSection seg2: %v", err)
+	}
+	fake.objects[seg2Key].data[500] ^= 0xff
+
+	seg2Meta, ok, err := tm.HeadObject(context.Background(), seg2Key)
+	if err != nil || !ok {
+		t.Fatalf("HeadObject seg2=(%v, %v)", ok, err)
+	}
+	beforeSeg2Deletes := fake.deleteObjectCalls
+	if _, err := tm.DownloadObjectAndCleanup(context.Background(), seg2Meta, syncRoot, nil); err == nil {
+		t.Fatal("expected corrupted seg2 download to fail checksum")
+	}
+
+	partPath := filepath.Join(syncRoot, logicalRel+".r2sync.part")
+	partBytes, err := os.ReadFile(partPath)
+	if err != nil {
+		t.Fatalf("read .r2sync.part after seg2 rollback: %v", err)
+	}
+	if len(partBytes) != 1200 || !bytes.Equal(partBytes, payload[:1200]) {
+		t.Fatalf("expected .r2sync.part truncated back to exact seg1 1200 B intact, got %d B", len(partBytes))
+	}
+	if fake.deleteObjectCalls != beforeSeg2Deletes {
+		t.Fatal("corrupted seg2 must NOT be deleted from R2")
+	}
+	if _, stillOnR2 := fake.objects[seg2Key]; !stillOnR2 {
+		t.Fatal("corrupted seg2 must remain on R2")
+	}
 }
